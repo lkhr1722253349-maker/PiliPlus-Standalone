@@ -1123,13 +1123,15 @@ index 0000000000000000000000000000000000000000..81a8302d89803e523a6d5cd4792a64d3
 +}
 diff --git a/lib/pages/listening/controller.dart b/lib/pages/listening/controller.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba5cd10663
+index 0000000000000000000000000000000000000000..55a1d9a729920a83d2ddab5ea9c2e95009431968
 --- /dev/null
 +++ b/lib/pages/listening/controller.dart
-@@ -0,0 +1,915 @@
+@@ -0,0 +1,1002 @@
 +import 'dart:async';
 +import 'dart:io' show Platform;
 +import 'dart:math';
++
++import 'playback_intent.dart';
 +
 +import 'package:PiliPlus/http/browser_ua.dart';
 +import 'package:PiliPlus/http/fav.dart';
@@ -1270,6 +1272,8 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +    }
 +  }
 +
++  final _intent = PlaybackIntent();
++  Timer? _unexpectedPause;
 +  Player? _player;
 +  Future<Player>? _creatingPlayer;
 +  final List<StreamSubscription<dynamic>> _subscriptions = [];
@@ -1292,13 +1296,14 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +    }
 +    _naming = true;
 +    try {
++      final checked = <String>{};
 +      for (final list in playlists.toList()) {
 +        for (final song in list.songs.toList()) {
 +          final source = song.source;
-+          final checkedSource = 'quoted-v2:${source.key}';
++          final checkedSource = 'recording-v3:${source.key}';
 +          if (song.nameEdited ||
 +              song.namedSource == checkedSource ||
-+              source.cid == 0) {
++              source.cid == 0 || !checked.add(song.id)) {
 +            continue;
 +          }
 +          try {
@@ -1308,7 +1313,12 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +                !list.songs.contains(song)) {
 +              continue;
 +            }
-+            if (name != null) song.name = name;
++            if (name == null) continue;
++            song
++              ..name = name.track
++              ..recordingTitle = name.title
++              ..recordingBvid = name.bvid
++              ..neteaseId = name.id;
 +            song.namedSource = checkedSource;
 +            await save();
 +          } catch (_) {
@@ -1325,30 +1335,33 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +    }
 +  }
 +
-+  Future<String?> _confirmedSongName(ListeningSong song, SongSource source) async {
-+    var tags = <String>[];
-+    try {
-+      tags = await ListeningMetadata().nameHints(source);
-+    } catch (_) {
-+      // The video title can still provide a query when tags are unavailable.
-+    }
-+    final quoted = quotedSongNames(source.title).toList();
-+    final titleParts = source.title.split(RegExp(r'\s+[-–—]\s+|[|｜]'));
-+    final hints = {
-+      for (final tag in tags) tag.trim(),
-+      ...quoted.map((name) => '《$name》'),
-+      if (tags.isEmpty && quoted.isEmpty)
-+        titleParts.length == 2
-+            ? titleParts.last.replaceAll(RegExp(r'【[^】]*】'), '').trim()
-+            : song.name.trim(),
-+    }..remove('');
-+    if (hints.isEmpty) return null;
++  Future<({String track, String title, String? bvid, int? id})?>
++      _confirmedSongName(ListeningSong song, SongSource source) async {
 +    final video = await detail(source.bvid);
-+    final part = video.pages?.where((part) => part.cid == source.cid).firstOrNull;
++    final part = video.pages?.where((p) => p.cid == source.cid).firstOrNull;
 +    final seconds = part?.duration ?? 0;
 +    if (seconds <= 0) return null;
++    final multi = (video.pages?.length ?? 0) > 1;
++    final title = multi ? part?.part ?? '' : video.title ?? source.title;
++    final quoted = quotedSongNames(title).toSet();
++    if (quoted.length > 1 || title.trim().isEmpty) return null;
++    final hints = <String>{...quoted};
++    if (quoted.isEmpty) {
++      if (!multi) {
++        try {
++          for (final tag in await ListeningMetadata().nameHints(source)) {
++            hints.add(quotedSongNames(tag).firstOrNull ?? tag);
++          }
++        } catch (_) {}
++      }
++      for (final field in title.split(RegExp(r'\s+[-–—]\s+|[|｜]')).reversed.take(2)) {
++        hints.add(field.replaceAll(RegExp(r'【[^】]*】'), '').trim());
++      }
++      if (!multi) hints.add(song.name.trim());
++      hints.remove('');
++    }
 +    final lyrics = LyricsSearch();
-+    final confirmed = <String>{};
++    final confirmed = <String, NeteaseSong>{};
 +    try {
 +      for (final rawHint in hints.take(3)) {
 +        final quotedHint = quotedSongNames(rawHint).firstOrNull;
@@ -1361,30 +1374,52 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +        }
 +        NeteaseSong? match() => matchNeteaseSongName(
 +          hint: hint,
-+          videoTitle: '${video.title ?? ''} ${source.title}',
++          videoTitle: title,
 +          partSeconds: seconds,
 +          candidates: candidates,
 +        );
 +        var track = match();
-+        if (track == null && candidates.every((song) =>
-+            normalizeNeteaseText(song.name) != normalizeNeteaseText(hint))) {
-+          candidates.addAll((await lyrics.searchLrclib(hint)).map((song) => NeteaseSong(
-+            id: 0, name: song.title, artists: song.artist, album: '',
-+            durationMs: song.duration * 1000,
-+          )));
-+          track = match();
++        if (track == null) {
++          try {
++            candidates.addAll((await lyrics.searchLrclib(hint)).map((item) =>
++              NeteaseSong(id: 0, name: item.title, artists: item.artist,
++                  album: '', durationMs: item.duration * 1000)));
++            track = match();
++          } catch (_) {}
 +        }
-+        if (track == null) continue;
-+        final query = '${track.name} ${track.artists}'.trim();
-+        final results = await search(query, 1);
-+        if (results.any((item) => item.bvid == source.bvid)) {
-+          confirmed.add(quotedHint ?? quotedSongNames(track.name).firstOrNull ?? track.name);
++        if (track == null || track.artists.trim().isEmpty) continue;
++        if (!creditsArtist(title, track)) {
++          if (multi || RegExp(r'^[\u4e00-\u9fffA-Za-z]{2,10}\s*《').hasMatch(title)) {
++            continue;
++          }
++          final hits = await search('${track.name} ${track.artists}', 1);
++          if (!hits.any((item) => item.bvid == source.bvid)) continue;
 +        }
++        confirmed[normalizeNeteaseText(track.name)] = track;
 +      }
 +    } finally {
 +      lyrics.close();
 +    }
-+    return confirmed.length == 1 ? confirmed.single : null;
++    if (confirmed.length != 1) return null;
++    final track = confirmed.values.single;
++    final name = quoted.firstOrNull ?? track.name;
++    String? recording;
++    String? bvid;
++    if (preferredRecording(title, track)) {
++      recording = title;
++      bvid = source.bvid;
++    } else {
++      try {
++        final hits = await search('${track.artists} $name 百万豪装录音棚', 1);
++        final best = bestNeteaseCandidate(track, hits.where((hit) =>
++          preferredRecording(hit.title, track) &&
++          (hit.duration - seconds).abs() <= 10).toList());
++        recording = best?.title;
++        bvid = best?.bvid;
++      } catch (_) {}
++    }
++    return (track: name, title: recording ?? '${track.artists}《$name》',
++        bvid: bvid, id: track.id > 0 ? track.id : null);
 +  }
 +
 +  String? _openError;
@@ -1578,7 +1613,10 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +      configuration: PlayerConfiguration(
 +        options: {
 +          'video': 'no',
-+          if (Platform.isAndroid) 'ao': Pref.audioOutput,
++          if (Platform.isAndroid)
++            'ao': Pref.audioOutput == 'opensles,aaudio,audiotrack'
++                ? 'audiotrack,opensles,aaudio'
++                : Pref.audioOutput,
 +          'volume':
 +              (Platform.isAndroid
 +                      ? Pref.playerVolume
@@ -1603,7 +1641,18 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +        duration.value = value;
 +      }),
 +      player.stream.playing.listen((value) {
++        _unexpectedPause?.cancel();
 +        playing.value = value;
++        if (value && !_intent.requested) {
++          unawaited(player.pause());
++        } else if (!value && _intent.requested && !loading.value) {
++          // mpv sends playing=false before completed. Allow EOF to arrive.
++          final request = _request;
++          _unexpectedPause = Timer(const Duration(seconds: 2), () {
++            if (request == _request && _intent.requested &&
++                !playing.value && !loading.value) unawaited(pause());
++          });
++        }
 +        _publish();
 +      }),
 +      player.stream.error.listen((error) {
@@ -1616,7 +1665,7 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +                startup.complete(error);
 +              }
 +            }
-+          } else if (_ownsMediaSession &&
++          } else if (_intent.requested && _ownsMediaSession &&
 +              _readyRequest == _request &&
 +              _streamRetries < 2) {
 +            final list = playlists
@@ -1631,8 +1680,9 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +                  resumeAt: position.value,
 +                ),
 +              );
-+          } else if (_ownsMediaSession && _readyRequest == _request) {
++          } else if (_intent.requested && _ownsMediaSession && _readyRequest == _request) {
 +            _readyRequest = null;
++            unawaited(pause());
 +            song.error = '重试后仍无法播放，可再试一次或换源：$error';
 +            unawaited(save());
 +            _notifyUnavailable(song);
@@ -1640,7 +1690,7 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +        }
 +      }),
 +      player.stream.completed.listen((value) {
-+        if (!value ||
++        if (!value || !_intent.requested ||
 +            loading.value ||
 +            !_ownsMediaSession ||
 +            _readyRequest != _request) {
@@ -1648,6 +1698,7 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +        }
 +        _readyRequest = null;
 +        if (shutdownTimerService.isWaiting) {
++          unawaited(pause());
 +          shutdownTimerService.handleWaiting();
 +        } else {
 +          unawaited(next(completed: true));
@@ -1693,8 +1744,8 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +  void _publish() {
 +    if (!_ownsMediaSession) return;
 +    videoPlayerServiceHandler?.onUpdateState(
-+      playing.value ? PlayerStatus.playing : PlayerStatus.paused,
-+      false,
++      _intent.requested ? PlayerStatus.playing : PlayerStatus.paused,
++      _intent.buffering(loading: loading.value, playing: playing.value),
 +      false,
 +      position: position.value,
 +      speed: speed.value,
@@ -1720,14 +1771,16 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +    bool reportFailure = true,
 +    bool automatic = false,
 +  }) async {
++    _intent.start();
 +    final request = ++_request;
 +    if (_startup case final startup? when !startup.isCompleted) {
 +      startup.complete(null);
 +    }
-+    _startupRequest = automatic ? request : null;
++    _startupRequest = automatic || attempt > 0 ? request : null;
 +    _readyRequest = null;
 +    _notifiedFailure = null;
 +    loading.value = true;
++    _publish();
 +    current.value = song;
 +    if (attempt == 0) {
 +      _trafficSession++;
@@ -1762,6 +1815,9 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +            if (request != _request) return null;
 +            continue;
 +          }
++          if (reportFailure) _intent.pause(loading: true);
++          await _player?.pause();
++          if (request != _request) return null;
 +          song.error = '重试后仍无法播放，可再试一次或搜索换源：$e';
 +          if (reportFailure) {
 +            SmartDialog.showToast(song.error!);
@@ -1773,6 +1829,7 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +    } finally {
 +      if (request == _request) {
 +        loading.value = false;
++        _publish();
 +        await save();
 +      }
 +    }
@@ -1810,8 +1867,6 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +        }
 +        if (request != _request) return;
 +        _bindSession();
-+        await audioSessionHandler?.setActive(true);
-+        if (request != _request) return;
 +        videoPlayerServiceHandler?.setListeningMediaItem(
 +          MediaItem(
 +            id: 'listening:${song.id}',
@@ -1822,6 +1877,8 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +                : Uri.tryParse(song.source.cover),
 +          ),
 +        );
++        _publish();
++        if (!await _acquireFocus(request) || request != _request) return;
 +        player.setMediaHeader(
 +          userAgent: BrowserUa.pc,
 +          headers: {'Referer': 'https://www.bilibili.com/'},
@@ -1882,10 +1939,29 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +    }
 +  }
 +
++  Future<bool> _acquireFocus(int request) async {
++    final session = audioSessionHandler;
++    var granted = session == null && !Platform.isAndroid;
++    try {
++      if (session != null) granted = await session.activateListening();
++    } catch (_) {
++      granted = false;
++    }
++    if (request != _request) return false;
++    if (!granted) {
++      await pause();
++      SmartDialog.showToast('未获得音频焦点，播放已暂停');
++      return false;
++    }
++    return true;
++  }
++
 +  Future<void> resume() async {
++    if (loading.value) return;
++    final request = _request;
 +    final song = current.value;
 +    if (song == null) return;
-+    if (song.error != null || _player == null) {
++    if (_intent.reopen || song.error != null || _player == null) {
 +      final list = playlists
 +          .where((list) => list.songs.contains(song))
 +          .firstOrNull;
@@ -1896,12 +1972,21 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +      await videoPlayerServiceHandler?.pause();
 +      await PlPlayerController.pauseIfExists();
 +    }
++    if (request != _request) return;
 +    _bindSession();
-+    await audioSessionHandler?.setActive(true);
++    if (!await _acquireFocus(request) || request != _request) return;
++    _intent.start();
++    _readyRequest = request;
 +    await _player?.play();
 +  }
 +
 +  Future<void> pause() async {
++    ++_request;
++    _intent.pause(loading: loading.value);
++    _readyRequest = null;
++    loading.value = false;
++    _unexpectedPause?.cancel();
++    _publish();
 +    if (_startup case final startup? when !startup.isCompleted) {
 +      startup.complete(null);
 +    }
@@ -1981,6 +2066,7 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +      if (!add.isSuccess) throw StateError('新视频收藏失败，已保留原音源：$add');
 +    }
 +    song.replace(replacement);
++    unawaited(refreshSongNames());
 +    song.pendingFavoriteSync =
 +        song.folderIds.isNotEmpty && old.aid != replacement.aid;
 +    await save();
@@ -2027,6 +2113,7 @@ index 0000000000000000000000000000000000000000..0b30668302e9562cf8f9f569e5b13fba
 +
 +  @override
 +  void onClose() {
++    _unexpectedPause?.cancel();
 +    ++_request;
 +    if (_startup case final startup? when !startup.isCompleted) {
 +      startup.complete(null);
@@ -3080,10 +3167,10 @@ index 0000000000000000000000000000000000000000..565ea8f186664d651886bb12ba04180c
 +}
 diff --git a/lib/pages/listening/models.dart b/lib/pages/listening/models.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..835c90d22e759c0b1e48b8bdc541f4a6a0f59b19
+index 0000000000000000000000000000000000000000..614e08f6a938398bfbb1dcd601fc2966f310e25b
 --- /dev/null
 +++ b/lib/pages/listening/models.dart
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,155 @@
 +class SongSource {
 +  final String bvid;
 +  final int aid;
@@ -3123,7 +3210,15 @@ index 0000000000000000000000000000000000000000..835c90d22e759c0b1e48b8bdc541f4a6
 +class ListeningSong {
 +  final String id;
 +  String name;
-+  String get displayName => name;
++  String? recordingTitle;
++  String? recordingBvid;
++  int? neteaseId;
++  String get displayName => recordingTitle ?? name;
++
++  void clearMatch() {
++    recordingTitle = recordingBvid = null;
++    neteaseId = null;
++  }
 +  bool nameEdited;
 +  String? namedSource;
 +  final SongSource original;
@@ -3139,6 +3234,9 @@ index 0000000000000000000000000000000000000000..835c90d22e759c0b1e48b8bdc541f4a6
 +    required this.name,
 +    this.nameEdited = false,
 +    this.namedSource,
++    this.neteaseId,
++    this.recordingBvid,
++    this.recordingTitle,
 +    required this.original,
 +    SongSource? source,
 +    List<SongSource>? previousSources,
@@ -3152,6 +3250,7 @@ index 0000000000000000000000000000000000000000..835c90d22e759c0b1e48b8bdc541f4a6
 +
 +  void replace(SongSource replacement) {
 +    if (source.key != replacement.key) previousSources.add(source);
++    if (!nameEdited) clearMatch();
 +    source = replacement;
 +    error = null;
 +  }
@@ -3162,6 +3261,9 @@ index 0000000000000000000000000000000000000000..835c90d22e759c0b1e48b8bdc541f4a6
 +    nameEdited:
 +        json['nameEdited'] ?? (json['name'] != json['original']['title']),
 +    namedSource: json['namedSource'],
++    neteaseId: json['neteaseId'],
++    recordingBvid: json['recordingBvid'],
++    recordingTitle: json['recordingTitle'],
 +    original: SongSource.fromJson(json['original']),
 +    source: SongSource.fromJson(json['source']),
 +    previousSources: (json['previousSources'] as List? ?? [])
@@ -3177,6 +3279,9 @@ index 0000000000000000000000000000000000000000..835c90d22e759c0b1e48b8bdc541f4a6
 +    'name': name,
 +    'nameEdited': nameEdited,
 +    'namedSource': namedSource,
++    'neteaseId': neteaseId,
++    'recordingBvid': recordingBvid,
++    'recordingTitle': recordingTitle,
 +    'original': original.toJson(),
 +    'source': source.toJson(),
 +    'previousSources': previousSources.map((e) => e.toJson()).toList(),
@@ -3223,10 +3328,10 @@ index 0000000000000000000000000000000000000000..835c90d22e759c0b1e48b8bdc541f4a6
 +}
 diff --git a/lib/pages/listening/netease.dart b/lib/pages/listening/netease.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..a2983674446d6429c6ebc0c04df421662b64fa89
+index 0000000000000000000000000000000000000000..980644a3c0be4ed11fa0260fd18330046e58cafe
 --- /dev/null
 +++ b/lib/pages/listening/netease.dart
-@@ -0,0 +1,360 @@
+@@ -0,0 +1,379 @@
 +import 'dart:convert';
 +import 'dart:math';
 +
@@ -3362,11 +3467,21 @@ index 0000000000000000000000000000000000000000..a2983674446d6429c6ebc0c04df42166
 +  return credited.length == 1 ? credited.single : null;
 +}
 +
-+/// Picks the best Bilibili search result for a NetEase song.
-+///
-+/// Candidates must be close in duration, then a title/artist match is
-+/// required. Among matches, closer duration wins, then play count, then the
-+/// requested "百万豪装录音" style title preference.
++bool creditsArtist(String title, NeteaseSong track) {
++  final text = normalizeNeteaseText(title.replaceAll(RegExp(r'《[^》]*》'), ''));
++  return track.artists.split(' / ').map(normalizeNeteaseText).any(
++    (artist) => artist.length >= 2 && text.contains(artist),
++  );
++}
++
++bool preferredRecording(String title, NeteaseSong track) {
++  final quotes = RegExp(r'《([^》]+)》').allMatches(title).toList();
++  return quotes.length == 1 &&
++      normalizeNeteaseText(quotes.single[1]!) == normalizeNeteaseText(track.name) &&
++      creditsArtist(title, track) && title.contains('百万豪装录音') &&
++      !RegExp(r'翻唱|串烧|合集|伴奏|cover|remix', caseSensitive: false).hasMatch(title);
++}
++
 +SearchVideoItemModel? bestNeteaseCandidate(
 +  NeteaseSong song,
 +  List<SearchVideoItemModel> candidates,
@@ -3374,7 +3489,7 @@ index 0000000000000000000000000000000000000000..a2983674446d6429c6ebc0c04df42166
 +  final target = song.durationMs / 1000;
 +  if (target <= 0) return null;
 +  final songName = normalizeNeteaseText(song.name);
-+  final artist = normalizeNeteaseText(song.artists);
++  if (songName.isEmpty) return null;
 +  final tolerance = max(12.0, target * 0.05);
 +
 +  final within = candidates.where((item) {
@@ -3387,8 +3502,12 @@ index 0000000000000000000000000000000000000000..a2983674446d6429c6ebc0c04df42166
 +  bool matches(SearchVideoItemModel item) {
 +    final title = normalizeNeteaseText(item.title);
 +    if (title.isEmpty) return false;
-+    if (songName.isNotEmpty && title.contains(songName)) return true;
-+    return artist.isNotEmpty && title.contains(artist);
++    final quoted = RegExp(r'《([^》]+)》').allMatches(item.title).toList();
++    if (quoted.isNotEmpty) {
++      return quoted.length == 1 &&
++          normalizeNeteaseText(quoted.single[1]!) == songName;
++    }
++    return title.contains(songName);
 +  }
 +
 +  var pool = within.where(matches).toList();
@@ -3406,6 +3525,11 @@ index 0000000000000000000000000000000000000000..a2983674446d6429c6ebc0c04df42166
 +      item.title.contains('百万豪装录音');
 +
 +  pool.sort((a, b) {
++    int confidence(SearchVideoItemModel item) =>
++        preferredRecording(item.title, song) ? 2 :
++        creditsArtist(item.title, song) ? 1 : 0;
++    final byCredit = confidence(b).compareTo(confidence(a));
++    if (byCredit != 0) return byCredit;
 +    final byBucket = bucket(a).compareTo(bucket(b));
 +    if (byBucket != 0) return byBucket;
 +    final byPlay = (b.stat.view ?? 0).compareTo(a.stat.view ?? 0);
@@ -3587,6 +3711,30 @@ index 0000000000000000000000000000000000000000..a2983674446d6429c6ebc0c04df42166
 +    );
 +  }
 +}
+diff --git a/lib/pages/listening/playback_intent.dart b/lib/pages/listening/playback_intent.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..b172b8158883d3e4eff399e3e5ccc02d2142b2ac
+--- /dev/null
++++ b/lib/pages/listening/playback_intent.dart
+@@ -0,0 +1,18 @@
++/// Keep AudioService active across mpv's pause -> EOF -> open sequence.
++class PlaybackIntent {
++  bool requested = false;
++  bool reopen = false;
++
++  bool buffering({required bool loading, required bool playing}) =>
++      requested && (loading || !playing);
++
++  void start() {
++    requested = true;
++    reopen = false;
++  }
++
++  void pause({required bool loading}) {
++    requested = false;
++    reopen |= loading;
++  }
++}
 diff --git a/lib/pages/listening/song_name.dart b/lib/pages/listening/song_name.dart
 new file mode 100644
 index 0000000000000000000000000000000000000000..623304e56b1cb76f3342ae2257e0599913283453
@@ -3668,11 +3816,12 @@ index 0000000000000000000000000000000000000000..623304e56b1cb76f3342ae2257e05999
 +}
 diff --git a/lib/pages/listening/view.dart b/lib/pages/listening/view.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..cf9dc33bfd9455cd849405a0b8d10a38a23174e6
+index 0000000000000000000000000000000000000000..a2edfcc88155fbf74a44df8fd546abc2788d7da2
 --- /dev/null
 +++ b/lib/pages/listening/view.dart
-@@ -0,0 +1,1250 @@
+@@ -0,0 +1,1267 @@
 +import 'dart:async';
++import 'package:url_launcher/url_launcher.dart' show launchUrl, LaunchMode;
 +
 +import 'package:PiliPlus/http/fav.dart';
 +import 'package:PiliPlus/http/loading_state.dart';
@@ -4167,6 +4316,9 @@ index 0000000000000000000000000000000000000000..cf9dc33bfd9455cd849405a0b8d10a38
 +              name: song.name,
 +              nameEdited: true,
 +              namedSource: 'netease',
++              neteaseId: song.id,
++              recordingTitle: preferredRecording(source.title, song)
++                  ? source.title : '${song.artists}《${song.name}》',
 +              original: source,
 +            ),
 +          );
@@ -4223,6 +4375,7 @@ index 0000000000000000000000000000000000000000..cf9dc33bfd9455cd849405a0b8d10a38
 +        name: song.name,
 +        nameEdited: true,
 +        namedSource: 'netease',
++        neteaseId: song.id,
 +        original: source,
 +        error: error ?? '未找到匹配的 B 站音源，请手动换源',
 +      ),
@@ -4312,6 +4465,7 @@ index 0000000000000000000000000000000000000000..cf9dc33bfd9455cd849405a0b8d10a38
 +        ),
 +      );
 +      if (name != null) {
++        song.clearMatch();
 +        song.name = name;
 +        song.nameEdited = true;
 +        song.namedSource = song.source.key;
@@ -4548,6 +4702,12 @@ index 0000000000000000000000000000000000000000..cf9dc33bfd9455cd849405a0b8d10a38
 +              switch (action) {
 +                case 'replace':
 +                  await _replace(song);
++                case 'recording':
++                  await launchUrl(Uri.https('www.bilibili.com',
++                      '/video/${song.recordingBvid}'), mode: LaunchMode.externalApplication);
++                case 'netease':
++                  await launchUrl(Uri.https('music.163.com', '/song',
++                      {'id': song.neteaseId.toString()}), mode: LaunchMode.externalApplication);
 +                case 'tags':
 +                  await _chooseSongTag(song);
 +                case 'lyrics':
@@ -4561,6 +4721,7 @@ index 0000000000000000000000000000000000000000..cf9dc33bfd9455cd849405a0b8d10a38
 +                    initial: song.name,
 +                  );
 +                  if (name != null) {
++                    song.clearMatch();
 +                    song.name = name;
 +                    song.nameEdited = true;
 +                    await controller.save();
@@ -4614,6 +4775,10 @@ index 0000000000000000000000000000000000000000..cf9dc33bfd9455cd849405a0b8d10a38
 +            }),
 +            itemBuilder: (_) => [
 +              const PopupMenuItem(value: 'lyrics', child: Text('歌词设置')),
++              if (song.recordingBvid != null)
++                const PopupMenuItem(value: 'recording', child: Text('打开匹配的录音棚视频')),
++              if (song.neteaseId != null)
++                const PopupMenuItem(value: 'netease', child: Text('在网易云音乐打开')),
 +              const PopupMenuItem(value: 'tags', child: Text('使用歌曲标签命名')),
 +              const PopupMenuItem(value: 'replace', child: Text('搜索换源并同步收藏')),
 +              const PopupMenuItem(value: 'rename', child: Text('修改歌曲名称')),
@@ -5721,18 +5886,40 @@ index 6df79f343db0b1b79ba2132697d02f88f3fdda92..109973cdd2f50086504297685c34eb2f
      mediaItem.add(null);
      _item.clear();
 diff --git a/lib/services/audio_session.dart b/lib/services/audio_session.dart
-index a90b531edb11701f9701bb299afc2f70483cd0f5..16ba5699b53242d6e409229f96781ce410644a51 100644
+index a90b531edb11701f9701bb299afc2f70483cd0f5..903fb9ad5d9331b6c38e5b4d3b795e0f1cabf94f 100644
 --- a/lib/services/audio_session.dart
 +++ b/lib/services/audio_session.dart
-@@ -5,6 +5,7 @@ import 'package:audio_session/audio_session.dart';
+@@ -4,30 +4,62 @@ import 'package:audio_session/audio_session.dart';
+ 
  class AudioSessionHandler {
    late AudioSession _session;
++  late final Future<void> _ready;
++
++  Future<bool> activateListening() async {
++    await _ready;
++    return _session.setActive(true, androidWillPauseWhenDucked: true);
++  }
    bool _shouldResume = false;
 +  bool _listeningInterrupted = false;
  
-   Future<bool> setActive(bool active) {
+-  Future<bool> setActive(bool active) {
++  Future<bool> setActive(bool active) async {
++    await _ready;
++    if (!active && pauseListening != null) return true;
      return _session.setActive(active);
-@@ -22,12 +23,32 @@ class AudioSessionHandler {
+   }
+ 
+   AudioSessionHandler() {
+-    initSession();
++    _ready = initSession();
+   }
+ 
+   Future<void> initSession() async {
+     _session = await AudioSession.instance;
+-    _session.configure(const AudioSessionConfiguration.music());
++    await _session.configure(const AudioSessionConfiguration.music());
+ 
+     _session.interruptionEventStream.listen(_onInterrupted);
  
      // 耳机拔出暂停
      _session.becomingNoisyEventStream.listen((_) {
@@ -5751,8 +5938,11 @@ index a90b531edb11701f9701bb299afc2f70483cd0f5..16ba5699b53242d6e409229f96781ce4
 +      final handler = videoPlayerServiceHandler;
 +      if (event.begin) {
 +        _shouldResume = false;
-+        _listeningInterrupted = handler?.playbackState.value.playing ?? false;
-+        if (_listeningInterrupted) handler?.pause();
++        final active = handler?.playbackState.value.playing ?? false;
++        _listeningInterrupted = event.type != AudioInterruptionType.unknown &&
++            (_listeningInterrupted || active);
++        // Also interrupt the pending URL request before the player starts.
++        handler?.pause();
 +      } else {
 +        if (_listeningInterrupted && event.type != AudioInterruptionType.unknown) {
 +          handler?.play();
@@ -7052,10 +7242,12 @@ index 0000000000000000000000000000000000000000..b88e3fddf56ae5722990d9066b36db3d
 +}
 diff --git a/test/pages/listening/netease_test.dart b/test/pages/listening/netease_test.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..62fede52d97a10315a5102e14a1c9b1426f35d06
+index 0000000000000000000000000000000000000000..0a03b8374178deabb0bb090a6a95feadbc1851ff
 --- /dev/null
 +++ b/test/pages/listening/netease_test.dart
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,245 @@
++import 'package:PiliPlus/pages/listening/playback_intent.dart';
++import 'package:PiliPlus/pages/listening/models.dart';
 +import 'package:PiliPlus/models/search/result.dart';
 +import 'package:PiliPlus/pages/listening/netease.dart';
 +import 'package:flutter_test/flutter_test.dart';
@@ -7089,6 +7281,60 @@ index 0000000000000000000000000000000000000000..62fede52d97a10315a5102e14a1c9b14
 +}
 +
 +void main() {
++  const title = '王杰《不浪漫罪名》百万豪装录音棚大声听【Hi-res】';
++  const track = NeteaseSong(id: 1, name: '不浪漫罪名', artists: '王杰',
++      album: '', durationMs: 240000);
++  test('prioritizes a verified studio recording over popularity', () {
++    final studio = _candidate(title: title, bvid: 'BV1A2421f7FR',
++        duration: '04:04', play: 1);
++    expect(bestNeteaseCandidate(track, [
++      _candidate(title: '王杰《不浪漫罪名》', duration: '04:00', play: 999999),
++      studio,
++    ]), same(studio));
++    expect(preferredRecording('翻唱$title', track), isFalse);
++    expect(preferredRecording('其他歌手《不浪漫罪名》百万豪装录音棚', track), isFalse);
++  });
++
++  test('another song by the same artist cannot win', () {
++    expect(bestNeteaseCandidate(track, [
++      _candidate(title: '王杰《一场游戏一场梦》', duration: '04:00', play: 999999),
++    ]), isNull);
++  });
++
++  test('display metadata survives storage without changing lyric query or source', () {
++    const source = SongSource(bvid: 'original', aid: 2, cid: 3, page: 1, title: '原视频');
++    final song = ListeningSong(id: 'a', name: track.name, original: source,
++        recordingTitle: title, recordingBvid: 'BV1A2421f7FR', neteaseId: 1);
++    final saved = ListeningSong.fromJson(song.toJson());
++    expect(saved.name, track.name);
++    expect(saved.displayName, title);
++    expect(saved.source.bvid, 'original');
++    expect(saved.neteaseId, 1);
++    saved.clearMatch();
++    expect(saved.displayName, track.name);
++    expect(saved.recordingBvid, isNull);
++  });
++
++  test('EOF and loading preserve the active session until a real pause', () {
++    final intent = PlaybackIntent()..start();
++    expect(intent.buffering(loading: false, playing: true), isFalse);
++    expect(intent.buffering(loading: false, playing: false), isTrue);
++    expect(intent.buffering(loading: true, playing: false), isTrue);
++    intent.pause(loading: false);
++    expect(intent.requested, isFalse);
++    expect(intent.reopen, isFalse);
++    expect(intent.buffering(loading: false, playing: false), isFalse);
++  });
++
++  test('interruption during open requires a fresh request on resume', () {
++    final intent = PlaybackIntent()..start()..pause(loading: true);
++    expect(intent.requested, isFalse);
++    expect(intent.reopen, isTrue);
++    expect(intent.buffering(loading: true, playing: false), isFalse);
++    intent.start();
++    expect(intent.reopen, isFalse);
++  });
++
 +  const song = NeteaseSong(
 +    id: 3312263543,
 +    name: '恐龙的时代还是结束了（Intro）',
