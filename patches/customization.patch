@@ -1123,10 +1123,10 @@ index 0000000000000000000000000000000000000000..81a8302d89803e523a6d5cd4792a64d3
 +}
 diff --git a/lib/pages/listening/controller.dart b/lib/pages/listening/controller.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..3accf157ca889a43ff0488735cac6dcb87da7228
+index 0000000000000000000000000000000000000000..6c6922849bbf540c1653eb4669f9d04a826b8a4a
 --- /dev/null
 +++ b/lib/pages/listening/controller.dart
-@@ -0,0 +1,1011 @@
+@@ -0,0 +1,1162 @@
 +import 'dart:async';
 +import 'dart:io' show Platform;
 +import 'dart:math';
@@ -1136,6 +1136,8 @@ index 0000000000000000000000000000000000000000..3accf157ca889a43ff0488735cac6dcb
 +import 'package:PiliPlus/http/browser_ua.dart';
 +import 'package:PiliPlus/http/fav.dart';
 +import 'package:PiliPlus/http/loading_state.dart';
++import 'package:PiliPlus/http/init.dart' show Request;
++import 'package:PiliPlus/http/member.dart' show MemberHttp;
 +import 'package:PiliPlus/http/search.dart';
 +import 'package:PiliPlus/http/video.dart';
 +import 'package:PiliPlus/models/common/search/search_type.dart';
@@ -1238,7 +1240,7 @@ index 0000000000000000000000000000000000000000..3accf157ca889a43ff0488735cac6dcb
 +    final request = ++_lyricsRequest;
 +    activeLyrics.value = null;
 +    if (song == null) return;
-+    _lyricsIdentity = '${song.source.key}:${song.name}';
++    _lyricsIdentity = song.lyricsIdentity;
 +    lyricsOffset.value = Duration(
 +      milliseconds: GStorage.localCache.get(
 +        'listeningLyricsOffset:${song.source.key}',
@@ -1254,6 +1256,8 @@ index 0000000000000000000000000000000000000000..3accf157ca889a43ff0488735cac6dcb
 +        id: song.id,
 +        name: name,
 +        original: song.original,
++        artist: song.artist,
++        neteaseId: song.neteaseId,
 +        source: song.source,
 +      );
 +      final track = await service.preferred(
@@ -1262,7 +1266,7 @@ index 0000000000000000000000000000000000000000..3accf157ca889a43ff0488735cac6dcb
 +      );
 +      if (request == _lyricsRequest &&
 +          identical(current.value, song) &&
-+          song.name == name)
++          song.lyricsIdentity == snapshot.lyricsIdentity)
 +        activeLyrics.value = track;
 +    } catch (_) {
 +      /* Keep the cached lyrics when a service is unavailable. */
@@ -1289,67 +1293,206 @@ index 0000000000000000000000000000000000000000..3accf157ca889a43ff0488735cac6dcb
 +  int _streamRetries = 0;
 +  bool _naming = false;
 +  bool _namingPending = false;
++  final _metadataCache = <String, VideoDetailData>{};
++  final _pendingDetails = <String, Future<VideoDetailData>>{};
++
++  Future<VideoDetailData> _metadata(String bv) {
++    final cached = _metadataCache[bv];
++    if (cached != null) return Future.value(cached);
++    return _pendingDetails.putIfAbsent(bv, () =>
++        detail(bv).whenComplete(() { _pendingDetails.remove(bv); }));
++  }
++
++  Future<String?> lookupUploader(String bv) async {
++    try {
++      final video = await _metadata(bv);
++      final owner = usableCredit(video.owner?.name);
++      if (owner != null) return owner;
++      final mid = video.owner?.mid;
++      if (mid != null && mid > 0) {
++        final staff = video.staff?.where((s) => s.mid.toString() == '$mid').firstOrNull;
++        final credit = usableCredit(staff?.name);
++        if (credit != null) return credit;
++        final card = await MemberHttp.memberCardInfo(mid: mid);
++        if (card case Success(:final response)) {
++          final name = usableCredit(response.card?.name);
++          if (name != null) return name;
++        }
++      }
++    } catch (_) {
++      // The basic view API may still have the uploader.
++    }
++    try {
++      final res = await Request().get('/x/web-interface/view',
++          queryParameters: {'bvid': bv});
++      final data = res.data['data'];
++      if (res.data['code'] == 0 && data is Map && data['bvid'] == bv) {
++        return usableCredit(data['owner']?['name'] as String?);
++      }
++    } catch (_) {}
++    _metadataCache.remove(bv);
++    return null;
++  }
++
++  Future<List<NeteaseSong>> linkedSongs(List<int> ids) => NeteaseClient.songs(ids);
++
++  Future<void> _restoreMusicCredits(List<ListeningSong> songs) async {
++    final missing = <int, List<ListeningSong>>{};
++    for (final song in songs) {
++      final id = song.linkedMusicId;
++      if (id != null && usableCredit(song.artist) == null) {
++        (missing[id] ??= []).add(song);
++      }
++    }
++    final ids = missing.keys.toList();
++    for (var start = 0; start < ids.length && !isClosed; start += 100) {
++      try {
++        final tracks = await linkedSongs(ids.sublist(start, min(start + 100, ids.length)));
++        if (isClosed) return;
++        var changed = false;
++        for (final track in tracks) {
++          final artist = usableCredit(track.artists);
++          if (artist == null) continue;
++          for (final song in missing[track.id] ?? const <ListeningSong>[]) {
++            if (song.linkedMusicId != track.id || usableCredit(song.artist) != null) continue;
++            song.artist = artist;
++            song.neteaseId = track.id;
++            changed = true;
++          }
++        }
++        if (changed) await save();
++      } catch (_) {
++        // Failed batches can be retried on the next refresh.
++      }
++    }
++  }
++
++  Future<void>? _updatingAuthors;
++  bool _authorsPending = false;
++  final _authorTargets = <ListeningSong>{};
++
++  Future<void> refreshAuthors({ListeningPlaylist? only}) {
++    _authorTargets.addAll(only?.songs ?? playlists.expand((list) => list.songs).toList());
++    final running = _updatingAuthors;
++    if (running != null) {
++      _authorsPending = true;
++      return running;
++    }
++    return _updatingAuthors = _refreshAuthors().whenComplete(() {
++      _updatingAuthors = null;
++    });
++  }
++
++  Future<void> _refreshAuthors() async {
++    final attempted = <String>{};
++    do {
++      _authorsPending = false;
++      final targets = _authorTargets.toSet();
++      _authorTargets.clear();
++      final known = <String, String>{};
++      final groups = <String, List<ListeningSong>>{};
++      for (final song in playlists.expand((list) => list.songs)) {
++        final bv = song.source.bvid;
++        if (!bv.startsWith('BV')) continue;
++        final owner = usableCredit(song.uploader);
++        if (owner != null) {
++          known[bv] = owner;
++        } else {
++          if (targets.contains(song)) (groups[bv] ??= []).add(song);
++        }
++      }
++      var dirty = false;
++      for (final entry in groups.entries) {
++        final owner = known[entry.key];
++        if (owner == null) continue;
++        for (final song in entry.value) {
++          song.uploader = owner;
++          dirty = true;
++        }
++      }
++      if (dirty) await save();
++      final queue = groups.keys.where((bv) =>
++          !known.containsKey(bv) && !attempted.contains(bv) &&
++          groups[bv]!.any((song) => song.creditedArtist == null)).toList();
++      for (var start = 0; start < queue.length && !isClosed; start += 2) {
++        final batch = queue.skip(start).take(2).toList();
++        attempted.addAll(batch);
++        final names = await Future.wait(batch.map(lookupUploader));
++        if (isClosed) return;
++        var changed = false;
++        for (final (index, bv) in batch.indexed) {
++          final owner = usableCredit(names[index]);
++          if (owner == null) continue;
++          for (final song in groups[bv]!) {
++            if (song.source.bvid != bv || usableCredit(song.uploader) != null) continue;
++            song.uploader = owner;
++            changed = true;
++          }
++        }
++        if (changed) await save();
++        if (start + 2 < queue.length) {
++          await Future<void>.delayed(const Duration(milliseconds: 250));
++        }
++      }
++    } while (_authorsPending && !isClosed);
++  }
++
 +  Future<void> refreshSongNames() async {
++    // Do not hold up uploader names on a slow music or lyrics search.
++    final authors = refreshAuthors().catchError((Object _) {});
 +    if (_naming) {
 +      _namingPending = true;
++      await authors;
 +      return;
 +    }
 +    _naming = true;
 +    try {
-+      final checked = <String>{};
++      await _restoreMusicCredits([for (final list in playlists) ...list.songs]);
 +      for (final list in playlists.toList()) {
 +        for (final song in list.songs.toList()) {
++          if (isClosed) return;
 +          final source = song.source;
 +          final checkedSource = 'recording-v3:${source.key}';
-+          final needsName = !song.nameEdited && song.namedSource != checkedSource;
-+          final needsAuthor = song.uploader == null && song.displayArtist == '未知作者';
-+          if ((!needsName && !needsAuthor) ||
-+              source.cid == 0 || !checked.add(song.id)) {
++          if (song.nameEdited || song.namedSource == checkedSource || source.cid == 0) {
 +            continue;
 +          }
 +          try {
-+            final video = await detail(source.bvid);
-+            if (song.source.key != source.key || !list.songs.contains(song)) continue;
-+            if (song.uploader == null) {
-+              song.uploader = video.owner?.name ?? '';
-+              if (needsAuthor) await save();
-+            }
-+            if (!needsName || song.nameEdited) continue;
++            final video = await _metadata(source.bvid);
++            if (song.nameEdited || song.source.key != source.key ||
++                !list.songs.contains(song)) continue;
 +            final name = await _confirmedSongName(song, source, video);
-+            if (song.nameEdited ||
-+                song.source.key != source.key ||
-+                !list.songs.contains(song)) {
-+              continue;
-+            }
-+            if (name == null) continue;
++            if (isClosed || song.nameEdited || song.source.key != source.key ||
++                !list.songs.contains(song) || name == null) continue;
 +            song
 +              ..name = name.track
 +              ..artist = name.artist
 +              ..recordingTitle = name.title
 +              ..recordingBvid = name.bvid
-+              ..neteaseId = name.id;
-+            song.namedSource = checkedSource;
++              ..neteaseId = name.id
++              ..namedSource = checkedSource;
 +            await save();
 +          } catch (_) {
-+            /* Retry metadata later; playback remains available. */
++            // Retry metadata later; playback remains available.
 +          }
 +        }
 +      }
 +    } finally {
 +      _naming = false;
-+      if (_namingPending) {
++      if (_namingPending && !isClosed) {
 +        _namingPending = false;
 +        unawaited(refreshSongNames());
 +      }
 +    }
++    await authors;
 +  }
 +
 +  Future<({String track, String artist, String title, String? bvid, int? id})?>
 +      _confirmedSongName(ListeningSong song, SongSource source, VideoDetailData video) async {
 +    final part = video.pages?.where((p) => p.cid == source.cid).firstOrNull;
-+    final seconds = part?.duration ?? 0;
++    final multi = (video.pages?.length ?? 0) > 1 || (video.videos ?? 0) > 1;
++    final seconds = part?.duration ??
++        (!multi && video.cid == source.cid ? video.duration ?? 0 : 0);
 +    if (seconds <= 0) return null;
-+    final multi = (video.pages?.length ?? 0) > 1;
 +    final title = multi ? part?.part ?? '' : video.title ?? source.title;
 +    final quoted = quotedSongNames(title).toSet();
 +    if (quoted.length > 1 || title.trim().isEmpty) return null;
@@ -1463,7 +1606,7 @@ index 0000000000000000000000000000000000000000..3accf157ca889a43ff0488735cac6dcb
 +    final item = videoPlayerServiceHandler?.mediaItem.value;
 +    if (_ownsMediaSession &&
 +        song != null &&
-+        _lyricsIdentity != '${song.source.key}:${song.name}') {
++        _lyricsIdentity != song.lyricsIdentity) {
 +      unawaited(loadCurrentLyrics());
 +    }
 +    if (_ownsMediaSession &&
@@ -1571,7 +1714,14 @@ index 0000000000000000000000000000000000000000..3accf157ca889a43ff0488735cac6dcb
 +
 +  Future<VideoDetailData> detail(String bvid) async {
 +    final result = await VideoHttp.videoIntro(bvid: bvid);
-+    if (result case Success(:final response)) return response;
++    if (result case Success(:final response)) {
++      if (response.bvid != null && response.bvid != bvid) throw StateError('视频编号不符');
++      if (usableCredit(response.owner?.name) != null) {
++        _metadataCache[bvid] = response;
++        if (_metadataCache.length > 64) _metadataCache.remove(_metadataCache.keys.first);
++      }
++      return response;
++    }
 +    throw StateError(result.toString());
 +  }
 +
@@ -2059,7 +2209,8 @@ index 0000000000000000000000000000000000000000..3accf157ca889a43ff0488735cac6dcb
 +    String? delIds,
 +  }) => FavHttp.favVideo(resources: resources, addIds: addIds, delIds: delIds);
 +
-+  Future<void> replaceSource(ListeningSong song, SongSource replacement) async {
++  Future<void> replaceSource(ListeningSong song, SongSource replacement,
++      {String? uploader}) async {
 +    await retryFavoriteSync(song);
 +    if (song.pendingFavoriteSync) throw StateError('请先完成上一轮收藏同步再换源');
 +    final old = song.source;
@@ -2074,7 +2225,7 @@ index 0000000000000000000000000000000000000000..3accf157ca889a43ff0488735cac6dcb
 +      );
 +      if (!add.isSuccess) throw StateError('新视频收藏失败，已保留原音源：$add');
 +    }
-+    song.replace(replacement);
++    song.replace(replacement, newUploader: uploader);
 +    unawaited(refreshSongNames());
 +    song.pendingFavoriteSync =
 +        song.folderIds.isNotEmpty && old.aid != replacement.aid;
@@ -2175,10 +2326,10 @@ index 0000000000000000000000000000000000000000..aaf11cf5f9d5ec1f00bed8b5c8536a49
 +}
 diff --git a/lib/pages/listening/lyrics.dart b/lib/pages/listening/lyrics.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..147730157eefecbc6f9e86969fd0b743e3a756ae
+index 0000000000000000000000000000000000000000..e23db66420f676ba0a555bdb0f9ff9856b838ee7
 --- /dev/null
 +++ b/lib/pages/listening/lyrics.dart
-@@ -0,0 +1,649 @@
+@@ -0,0 +1,675 @@
 +import 'dart:convert';
 +
 +import 'package:PiliPlus/http/loading_state.dart';
@@ -2381,8 +2532,10 @@ index 0000000000000000000000000000000000000000..147730157eefecbc6f9e86969fd0b743
 +  final String provider;
 +  final String translatedLrc;
 +  final int duration;
++  final int? neteaseId;
 +  LyricCandidate(Map json)
-+    : title = json['trackName'] ?? '',
++    : neteaseId = json['neteaseId'] as int?,
++      title = json['trackName'] ?? '',
 +      artist = json['artistName'] ?? '',
 +      plain = json['plainLyrics'] ?? '',
 +      lrc = json['syncedLyrics'] ?? '',
@@ -2457,40 +2610,51 @@ index 0000000000000000000000000000000000000000..147730157eefecbc6f9e86969fd0b743
 +        .toList();
 +  }
 +
++  Future<LyricCandidate?> _musicLyrics(NeteaseSong song) async {
++    try {
++      final response = await _music.get(
++        '/api/song/lyric',
++        queryParameters: {'id': song.id, 'lv': -1, 'tv': -1},
++      );
++      final lyrics = response.data is String
++          ? jsonDecode(response.data)
++          : response.data;
++      final text = lyrics['lrc']?['lyric'] as String? ?? '';
++      if (lrcLines(text).isEmpty) return null;
++      return LyricCandidate({
++        'neteaseId': song.id,
++        'trackName': song.name,
++        'artistName': song.artists,
++        'duration': (song.durationMs / 1000).round(),
++        'syncedLyrics': text,
++        'translatedLyrics': lyrics['tlyric']?['lyric'] ?? '',
++        'provider': '网易云音乐',
++      });
++    } catch (_) {
++      return null;
++    }
++  }
++
++  Future<List<LyricCandidate>> forSong(ListeningSong song) async {
++    final id = song.neteaseId;
++    if (id != null && id > 0) {
++      final direct = await _musicLyrics(NeteaseSong(
++        id: id, name: song.name, artists: song.artist ?? '',
++        durationMs: 0, album: '',
++      ));
++      if (direct != null) return [direct];
++    }
++    return search(song.name);
++  }
++
 +  Future<List<LyricCandidate>> _searchMusic(String name) async {
 +    try {
 +      final songs = await NeteaseClient.search(name, client: _music);
-+      final found = await Future.wait(
-+        songs.map((song) async {
-+          try {
-+            final response = await _music.get(
-+              '/api/song/lyric',
-+              queryParameters: {'id': song.id, 'lv': -1, 'tv': -1},
-+            );
-+            final lyrics = response.data is String
-+                ? jsonDecode(response.data)
-+                : response.data;
-+            final text = lyrics['lrc']?['lyric'] as String? ?? '';
-+            if (lrcLines(text).isEmpty) return null;
-+            return LyricCandidate({
-+              'trackName': song.name,
-+              'artistName': song.artists,
-+              'duration': (song.durationMs / 1000).round(),
-+              'syncedLyrics': text,
-+              'translatedLyrics': lyrics['tlyric']?['lyric'] ?? '',
-+              'provider': '网易云音乐',
-+            });
-+          } catch (_) {
-+            return null;
-+          }
-+        }),
-+      );
-+      final available = found.whereType<LyricCandidate>().toList();
-+      if (available.isNotEmpty) return available;
++      final found = await Future.wait(songs.map(_musicLyrics));
++      return found.whereType<LyricCandidate>().toList();
 +    } catch (_) {
-+      /* Search the next query hint. */
++      return [];
 +    }
-+    return [];
 +  }
 +
 +  void close() {
@@ -2613,7 +2777,12 @@ index 0000000000000000000000000000000000000000..147730157eefecbc6f9e86969fd0b743
 +}) {
 +  final unique = <String, LyricCandidate>{};
 +  final name = (query ?? song.name).trim().toLowerCase();
++  final artist = usableCredit(song.artist)?.toLowerCase();
 +  for (final candidate in candidates) {
++    // Never auto-apply the lyrics of a different NetEase recording.
++    if (song.neteaseId != null && candidate.neteaseId != null &&
++        song.neteaseId != candidate.neteaseId) continue;
++    if (artist != null && candidate.artist.trim().toLowerCase() != artist) continue;
 +    final lines = lrcLines(candidate.lrc);
 +    if (candidate.title.trim().toLowerCase() != name ||
 +        !plausibleSongLyrics(
@@ -2750,8 +2919,11 @@ index 0000000000000000000000000000000000000000..147730157eefecbc6f9e86969fd0b743
 +  final LyricsSearch search = LyricsSearch();
 +  static String key(String text) =>
 +      sha256.convert(utf8.encode(text)).toString();
-+  static String sourceKey(ListeningSong song) =>
++  static String _legacyKey(ListeningSong song) =>
 +      key('${song.source.key}:${song.name}');
++  static String sourceKey(ListeningSong song) =>
++      song.neteaseId == null && usableCredit(song.artist) == null
++          ? _legacyKey(song) : key(song.lyricsIdentity);
 +  Future<LyricTrack?> preferred(
 +    ListeningSong song, {
 +    Duration duration = Duration.zero,
@@ -2760,7 +2932,7 @@ index 0000000000000000000000000000000000000000..147730157eefecbc6f9e86969fd0b743
 +    final original = saved(song);
 +    if (original?.priority == 0 && original!.confirmed) return original;
 +    try {
-+      var candidates = await search.search(song.name);
++      var candidates = await search.forSong(song);
 +      var candidate = selectSongLyrics(
 +        song,
 +        candidates,
@@ -2806,7 +2978,12 @@ index 0000000000000000000000000000000000000000..147730157eefecbc6f9e86969fd0b743
 +  }
 +
 +  LyricTrack? saved(ListeningSong song) {
-+    final json = GStorage.localCache.get('listeningLyrics:${sourceKey(song)}');
++    final currentKey = sourceKey(song);
++    var json = GStorage.localCache.get('listeningLyrics:$currentKey');
++    if (json == null && currentKey != _legacyKey(song)) {
++      final old = GStorage.localCache.get('listeningLyrics:${_legacyKey(song)}');
++      if (old is Map && old['confirmed'] == true) json = old;
++    }
 +    if (json is! Map) return null;
 +    final track = LyricTrack.fromJson(json);
 +    if (track.priority != 0 || track.original?.priority == 2) return null;
@@ -2830,10 +3007,10 @@ index 0000000000000000000000000000000000000000..147730157eefecbc6f9e86969fd0b743
 +}
 diff --git a/lib/pages/listening/lyrics_view.dart b/lib/pages/listening/lyrics_view.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..565ea8f186664d651886bb12ba04180c462f1584
+index 0000000000000000000000000000000000000000..1d6ba073dcc449eecc6d15f000ba2025ae060e7e
 --- /dev/null
 +++ b/lib/pages/listening/lyrics_view.dart
-@@ -0,0 +1,340 @@
+@@ -0,0 +1,342 @@
 +import 'dart:async';
 +
 +import 'package:PiliPlus/pages/listening/controller.dart';
@@ -2914,7 +3091,9 @@ index 0000000000000000000000000000000000000000..565ea8f186664d651886bb12ba04180c
 +    if (automatic && tracks.any((e) => e.priority == 0 && e.confirmed))
 +      return [];
 +    try {
-+      final candidates = await service.search.search(query.text.trim());
++      final candidates = automatic
++          ? await service.search.forSong(widget.song)
++          : await service.search.search(query.text.trim());
 +      if (!mounted) return [];
 +      LyricCandidate? chosen;
 +      if (automatic) {
@@ -3176,10 +3355,20 @@ index 0000000000000000000000000000000000000000..565ea8f186664d651886bb12ba04180c
 +}
 diff --git a/lib/pages/listening/models.dart b/lib/pages/listening/models.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..27ac64cb74c08514c091d9877de685804603c05f
+index 0000000000000000000000000000000000000000..1cce81f96a3ad704674ae968928e2c3cbdd704e2
 --- /dev/null
 +++ b/lib/pages/listening/models.dart
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,240 @@
++/// Old imports may contain literal placeholder values from either provider.
++String? usableCredit(String? raw) {
++  final value = raw?.trim();
++  if (value == null || const {
++    '', '未知', '未知作者', '未知歌手', '未知艺术家', '未知艺人', '未知up主',
++    'unknown', 'unknown artist', '<unknown>', 'null', '-',
++  }.contains(value.toLowerCase())) return null;
++  return value;
++}
++
 +class SongSource {
 +  final String bvid;
 +  final int aid;
@@ -3247,22 +3436,42 @@ index 0000000000000000000000000000000000000000..27ac64cb74c08514c091d9877de68580
 +    return name;
 +  }
 +
-+  String get displayArtist {
-+    final known = artist?.trim();
-+    if (known != null && known.isNotEmpty) return known;
++  String? get creditedArtist {
++    final known = usableCredit(artist);
++    if (known != null) return known;
 +    // Recover credits from 2.2.8 recordings without rewriting manual names.
 +    for (final title in [recordingTitle, name, source.title]) {
 +      if (title == null || _quote.allMatches(title).length != 1 ||
 +          _quote.firstMatch(title)?[1]?.trim() != displayName) continue;
-+      final prefix = _credit.firstMatch(title)?[1]?.trim();
++      final prefix = usableCredit(_credit.firstMatch(title)?[1]);
 +      if (prefix != null && prefix.isNotEmpty &&
 +          !RegExp(r'翻唱|原唱|推荐|现场|高音质|无损|经典|欣赏|一首|演唱|歌曲|音乐|好听').hasMatch(prefix)) {
 +        return prefix;
 +      }
 +    }
-+    final author = uploader?.trim();
-+    return author == null || author.isEmpty ? '未知作者' : author;
++    return null;
 +  }
++
++  String get displayArtist => creditedArtist ?? usableCredit(uploader) ?? '未知作者';
++
++  // Unmatched NetEase imports from earlier versions stored only a synthetic BV.
++  int? get linkedMusicId {
++    if ((neteaseId ?? 0) > 0) return neteaseId;
++    if (namedSource != 'netease' && nameEdited) return null;
++    final match = RegExp(r'^netease_([1-9]\d*)$').firstMatch(source.bvid);
++    return match == null ? null : int.tryParse(match[1]!);
++  }
++
++  void selectMusic({required int id, required String title, required String artists}) {
++    if (id != linkedMusicId) clearMatch();
++    name = title.trim();
++    artist = usableCredit(artists);
++    neteaseId = id;
++    nameEdited = true;
++    namedSource = 'netease';
++  }
++
++  String get lyricsIdentity => '${source.key}:$name:${artist ?? ''}:${neteaseId ?? ''}';
 +
 +  void clearMatch() {
 +    recordingTitle = recordingBvid = null;
@@ -3300,10 +3509,11 @@ index 0000000000000000000000000000000000000000..27ac64cb74c08514c091d9877de68580
 +       previousSources = previousSources ?? [],
 +       folderIds = folderIds ?? {};
 +
-+  void replace(SongSource replacement) {
++  void replace(SongSource replacement, {String? newUploader}) {
 +    if (source.key != replacement.key) previousSources.add(source);
 +    if (!nameEdited) clearMatch();
-+    uploader = null;
++    uploader = usableCredit(newUploader) ??
++        (source.bvid == replacement.bvid ? usableCredit(uploader) : null);
 +    source = replacement;
 +    error = null;
 +  }
@@ -3376,7 +3586,13 @@ index 0000000000000000000000000000000000000000..27ac64cb74c08514c091d9877de68580
 +      (e) => e.source.key == song.source.key && e.ownerMid == song.ownerMid,
 +    );
 +    if (existing.isNotEmpty) {
-+      existing.first.folderIds.addAll(song.folderIds);
++      final saved = existing.first;
++      saved.folderIds.addAll(song.folderIds);
++      saved.uploader = usableCredit(song.uploader) ?? usableCredit(saved.uploader);
++      if (saved.linkedMusicId != null && saved.linkedMusicId == song.linkedMusicId &&
++          usableCredit(saved.artist) == null) {
++        saved.artist = usableCredit(song.artist);
++      }
 +      return false;
 +    }
 +    songs.add(song);
@@ -3385,16 +3601,17 @@ index 0000000000000000000000000000000000000000..27ac64cb74c08514c091d9877de68580
 +}
 diff --git a/lib/pages/listening/netease.dart b/lib/pages/listening/netease.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..980644a3c0be4ed11fa0260fd18330046e58cafe
+index 0000000000000000000000000000000000000000..aed76bfc38d271b1eacc11f6763773e3926b0ff7
 --- /dev/null
 +++ b/lib/pages/listening/netease.dart
-@@ -0,0 +1,379 @@
+@@ -0,0 +1,398 @@
 +import 'dart:convert';
 +import 'dart:math';
 +
 +import 'package:PiliPlus/http/browser_ua.dart';
 +import 'package:PiliPlus/models/search/result.dart';
 +import 'package:dio/dio.dart';
++import 'package:PiliPlus/pages/listening/models.dart' show usableCredit;
 +
 +/// A reference to a NetEase Cloud Music song or playlist.
 +class NeteaseLink {
@@ -3505,27 +3722,39 @@ index 0000000000000000000000000000000000000000..980644a3c0be4ed11fa0260fd1833004
 +}) {
 +  final title = normalizeNeteaseText(hint);
 +  if (title.isEmpty || partSeconds <= 0) return null;
-+  final video = normalizeNeteaseText(videoTitle);
-+  final matches = <(String, String), NeteaseSong>{};
++  final matches = <String, NeteaseSong>{};
++  final version = RegExp(
++    r'翻唱|伴奏|纯音乐|现场|女声版|男声版|加速版|慢速版|\blive\b|\bremix\b|\bcover\b|\bdj\b',
++    caseSensitive: false,
++  );
 +  for (final song in candidates) {
 +    final seconds = song.durationMs / 1000;
-+    if (normalizeNeteaseText(song.name) != title ||
++    final artist = usableCredit(song.artists)?.toLowerCase();
++    final marker = version.firstMatch(song.name)?[0]?.toLowerCase();
++    if (artist == null || normalizeNeteaseText(song.name) != title ||
++        (marker != null && !videoTitle.toLowerCase().contains(marker)) ||
 +        seconds <= 0 ||
 +        (seconds - partSeconds).abs() > max(12, partSeconds * .05)) {
 +      continue;
 +    }
-+    matches[(song.name.toLowerCase(), song.artists.toLowerCase())] = song;
++    final old = matches[artist];
++    if (old != null) {
++      if (old.id > 0 && song.id <= 0) continue;
++      if ((old.id > 0) == (song.id > 0) &&
++          (old.durationMs / 1000 - partSeconds).abs() <=
++              (seconds - partSeconds).abs()) continue;
++    }
++    matches[artist] = song;
 +  }
 +  if (matches.length == 1) return matches.values.single;
-+  final credited = matches.values.where((song) =>
-+      song.artists.split(' / ').map(normalizeNeteaseText).any(
-+        (artist) => artist.length >= 2 && video.contains(artist),
-+      ));
++  final credited = matches.values.where((song) => creditsArtist(videoTitle, song));
 +  return credited.length == 1 ? credited.single : null;
 +}
 +
 +bool creditsArtist(String title, NeteaseSong track) {
-+  final text = normalizeNeteaseText(title.replaceAll(RegExp(r'《[^》]*》'), ''));
++  final text = normalizeNeteaseText(
++    title.replaceAll(RegExp(r'《[^》]*》'), '').replaceAll(RegExp(RegExp.escape(track.name), caseSensitive: false), ''),
++  );
 +  return track.artists.split(' / ').map(normalizeNeteaseText).any(
 +    (artist) => artist.length >= 2 && text.contains(artist),
 +  );
@@ -3615,10 +3844,14 @@ index 0000000000000000000000000000000000000000..980644a3c0be4ed11fa0260fd1833004
 +    ),
 +  );
 +
-+  static Future<List<NeteaseSong>> search(String name, {Dio? client}) async {
++  static Future<List<NeteaseSong>> search(
++    String name, {Dio? client, int limit = 10}
++  ) async {
++    name = name.trim();
++    if (name.isEmpty) return [];
 +    final response = await (client ?? _dio).get<dynamic>(
 +      '/api/cloudsearch/pc',
-+      queryParameters: {'s': name, 'type': 1, 'limit': 10},
++      queryParameters: {'s': name, 'type': 1, 'limit': limit.clamp(1, 30)},
 +    );
 +    final data = response.data is String
 +        ? jsonDecode(response.data as String)
@@ -3629,7 +3862,9 @@ index 0000000000000000000000000000000000000000..980644a3c0be4ed11fa0260fd1833004
 +    final result = data['result'];
 +    final list = result is Map ? result['songs'] : null;
 +    if (list is! List) return [];
-+    return list.whereType<Map>().map(_parseSong).whereType<NeteaseSong>().toList();
++    final seen = <int>{};
++    return list.whereType<Map>().map(_parseSong).whereType<NeteaseSong>()
++        .where((song) => seen.add(song.id)).toList();
 +  }
 +
 +  /// Resolves a short link such as `https://163cn.tv/xxxx` and parses it.
@@ -3666,7 +3901,7 @@ index 0000000000000000000000000000000000000000..980644a3c0be4ed11fa0260fd1833004
 +    return result.first;
 +  }
 +
-+  static Future<List<NeteaseSong>> songs(List<int> ids) async {
++  static Future<List<NeteaseSong>> songs(List<int> ids, {Dio? client}) async {
 +    final unique = <int>[];
 +    final seen = <int>{};
 +    for (final id in ids) {
@@ -3675,14 +3910,14 @@ index 0000000000000000000000000000000000000000..980644a3c0be4ed11fa0260fd1833004
 +    final byId = <int, NeteaseSong>{};
 +    for (var start = 0; start < unique.length; start += 100) {
 +      final batch = unique.sublist(start, min(start + 100, unique.length));
-+      final response = await _dio.get<dynamic>(
++      final response = await (client ?? _dio).get<dynamic>(
 +        '/api/song/detail/',
 +        queryParameters: {
 +          'id': batch.first,
 +          'ids': jsonEncode(batch),
 +        },
 +      );
-+      final data = response.data;
++      final data = response.data is String ? jsonDecode(response.data) : response.data;
 +      final list = data is Map ? data['songs'] : null;
 +      if (list is! List) continue;
 +      for (final item in list) {
@@ -3745,28 +3980,172 @@ index 0000000000000000000000000000000000000000..980644a3c0be4ed11fa0260fd1833004
 +  static NeteaseSong? _parseSong(Map json) {
 +    final id = json['id'];
 +    final name = json['name'];
-+    if (id is! num || name is! String || name.isEmpty) return null;
++    if (id is! num || id <= 0 || name is! String || name.trim().isEmpty) return null;
 +    final rawArtists = json['artists'] ?? json['ar'];
 +    final artists = <String>[];
 +    if (rawArtists is List) {
 +      for (final artist in rawArtists) {
 +        final value = artist is Map ? artist['name'] : null;
-+        if (value is String && value.isNotEmpty) artists.add(value);
++        if (value is String && usableCredit(value) != null) artists.add(value.trim());
 +      }
 +    }
 +    final rawAlbum = json['album'] ?? json['al'];
-+    final album = rawAlbum is Map ? rawAlbum['name'] as String? ?? '' : '';
-+    final cover = rawAlbum is Map ? (rawAlbum['picUrl'] as String? ?? '') : '';
++    final album = rawAlbum is Map ? rawAlbum['name']?.toString() ?? '' : '';
++    final cover = rawAlbum is Map ? rawAlbum['picUrl']?.toString() ?? '' : '';
 +    final duration = json['duration'] ?? json['dt'];
 +    return NeteaseSong(
 +      id: id.toInt(),
 +      name: name,
-+      artists: artists.join(' / '),
++      artists: artists.toSet().join(' / '),
 +      album: album,
 +      durationMs: duration is num ? duration.toInt() : 0,
 +      cover: cover,
 +    );
 +  }
++}
+diff --git a/lib/pages/listening/netease_picker.dart b/lib/pages/listening/netease_picker.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec8fc5b0eb064da40d7b21223202dee783c2422f
+--- /dev/null
++++ b/lib/pages/listening/netease_picker.dart
+@@ -0,0 +1,138 @@
++import 'package:PiliPlus/pages/listening/models.dart';
++import 'package:PiliPlus/pages/listening/netease.dart';
++import 'package:material_ui/material_ui.dart';
++
++Future<NeteaseSong?> pickNeteaseSong(
++  BuildContext context,
++  ListeningSong song, {
++  Future<List<NeteaseSong>> Function(String)? search,
++}) =>
++    showDialog<NeteaseSong>(
++      context: context,
++      builder: (_) => _NeteasePicker(song, search),
++    );
++
++class _NeteasePicker extends StatefulWidget {
++  final ListeningSong song;
++  final Future<List<NeteaseSong>> Function(String)? search;
++  const _NeteasePicker(this.song, this.search);
++
++  @override
++  State<_NeteasePicker> createState() => _NeteasePickerState();
++}
++
++class _NeteasePickerState extends State<_NeteasePicker> {
++  late final _input = TextEditingController(text: widget.song.displayName);
++  late Future<List<NeteaseSong>>? _results = _lookup();
++
++  Future<List<NeteaseSong>>? _lookup() {
++    final query = _input.text.trim();
++    if (query.isEmpty) return null;
++    final uri = firstLinkUri(query);
++    if (uri != null) {
++      if (!isNeteaseHost(uri.host) && !isNeteaseShortHost(uri.host)) {
++        return Future.value(const <NeteaseSong>[]);
++      }
++      return _fromLink(query);
++    }
++    return widget.search?.call(query) ?? NeteaseClient.search(query, limit: 25);
++  }
++
++  Future<List<NeteaseSong>> _fromLink(String query) async {
++    final link = await NeteaseClient.resolve(query);
++    return link.playlist ? const <NeteaseSong>[] : await NeteaseClient.songs([link.id]);
++  }
++
++  void _search() {
++    FocusScope.of(context).unfocus();
++    setState(() => _results = _lookup());
++  }
++
++  @override
++  void dispose() {
++    _input.dispose();
++    super.dispose();
++  }
++
++  String _duration(int milliseconds) {
++    final time = Duration(milliseconds: milliseconds);
++    return '${time.inMinutes}:${(time.inSeconds % 60).toString().padLeft(2, '0')}';
++  }
++
++  @override
++  Widget build(BuildContext context) => AlertDialog(
++    title: const Text('匹配网易云歌曲'),
++    content: SizedBox(
++      width: 520,
++      height: 460,
++      child: ListView(
++        children: [
++          TextField(
++            controller: _input,
++            textInputAction: TextInputAction.search,
++            onChanged: (_) {
++              if (_results != null) setState(() => _results = null);
++            },
++            onSubmitted: (_) => _search(),
++            decoration: InputDecoration(
++              labelText: '歌名、歌手或网易云单曲链接',
++              suffixIcon: IconButton(
++                tooltip: '搜索',
++                onPressed: _search,
++                icon: const Icon(Icons.search),
++              ),
++            ),
++          ),
++          Padding(
++            padding: const EdgeInsets.symmetric(vertical: 12),
++            child: Text(
++              '点选歌曲即可更新歌名和歌手，原音源和收藏保持不变。',
++              style: Theme.of(context).textTheme.bodySmall,
++            ),
++          ),
++          FutureBuilder<List<NeteaseSong>>(
++            future: _results,
++            builder: (context, snapshot) {
++              if (_results == null) return const Text('输入关键词后点击搜索');
++              if (snapshot.connectionState != ConnectionState.done) {
++                return const LinearProgressIndicator();
++              }
++              if (snapshot.hasError) {
++                return TextButton(
++                  onPressed: _search,
++                  child: const Text('网易云搜索失败，点此重试'),
++                );
++              }
++              final tracks = snapshot.requireData;
++              if (tracks.isEmpty) return const Text('未找到歌曲，试试其他歌名或歌手');
++              return Column(
++                children: [
++                  for (final track in tracks)
++                    ListTile(
++                      contentPadding: EdgeInsets.zero,
++                      selected: widget.song.neteaseId == track.id,
++                      title: Text(track.name, maxLines: 2, overflow: TextOverflow.ellipsis),
++                      subtitle: Text([
++                        if (track.artists.isNotEmpty) track.artists,
++                        if (track.album.isNotEmpty) track.album,
++                      ].join(' · '), maxLines: 2, overflow: TextOverflow.ellipsis),
++                      trailing: track.durationMs > 0
++                          ? Text(_duration(track.durationMs))
++                          : null,
++                      onTap: () => Navigator.pop(context, track),
++                    ),
++                ],
++              );
++            },
++          ),
++        ],
++      ),
++    ),
++    actions: [
++      TextButton(
++        onPressed: () => Navigator.pop(context),
++        child: const Text('取消'),
++      ),
++    ],
++  );
 +}
 diff --git a/lib/pages/listening/playback_intent.dart b/lib/pages/listening/playback_intent.dart
 new file mode 100644
@@ -3873,10 +4252,10 @@ index 0000000000000000000000000000000000000000..623304e56b1cb76f3342ae2257e05999
 +}
 diff --git a/lib/pages/listening/view.dart b/lib/pages/listening/view.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..66aa7b4fbc946e3a89265416d8ce210a78cee117
+index 0000000000000000000000000000000000000000..3a9f4a62459a485bab4ef711c52e2c6d7d24ccf4
 --- /dev/null
 +++ b/lib/pages/listening/view.dart
-@@ -0,0 +1,1315 @@
+@@ -0,0 +1,1342 @@
 +import 'dart:async';
 +import 'package:url_launcher/url_launcher.dart' show launchUrl, LaunchMode;
 +
@@ -3891,6 +4270,7 @@ index 0000000000000000000000000000000000000000..66aa7b4fbc946e3a89265416d8ce210a
 +import 'package:PiliPlus/pages/listening/favorite_link.dart';
 +import 'package:PiliPlus/pages/listening/models.dart';
 +import 'package:PiliPlus/pages/listening/netease.dart';
++import 'package:PiliPlus/pages/listening/netease_picker.dart';
 +import 'package:PiliPlus/pages/listening/song_name.dart';
 +import 'package:PiliPlus/pages/listening/lyrics_view.dart';
 +import 'package:PiliPlus/pages/listening/compact_lyrics.dart';
@@ -4145,6 +4525,7 @@ index 0000000000000000000000000000000000000000..66aa7b4fbc946e3a89265416d8ce210a
 +    String bvid, {
 +    int? folderId,
 +    int? folderOwnerMid,
++    String? uploader,
 +  }) async {
 +    final detail = await controller.detail(bvid);
 +    final parts = await _parts(detail);
@@ -4158,7 +4539,7 @@ index 0000000000000000000000000000000000000000..66aa7b4fbc946e3a89265416d8ce210a
 +        ListeningSong(
 +          id: controller.newId(),
 +          name: name,
-+          uploader: detail.owner?.name,
++          uploader: usableCredit(detail.owner?.name) ?? usableCredit(uploader),
 +          original: source,
 +          folderIds: {?folderId},
 +          ownerMid: folderId == null ? null : folderOwnerMid,
@@ -4276,6 +4657,7 @@ index 0000000000000000000000000000000000000000..66aa7b4fbc946e3a89265416d8ce210a
 +              bvid,
 +              folderId: syncFolder,
 +              folderOwnerMid: ownerMid,
++              uploader: video.upper?.name,
 +            );
 +          } catch (e) {
 +            // Keep even already-invalid favorite entries so their name can be
@@ -4376,7 +4758,7 @@ index 0000000000000000000000000000000000000000..66aa7b4fbc946e3a89265416d8ce210a
 +              name: song.name,
 +              nameEdited: true,
 +              namedSource: 'netease',
-+              uploader: detail.owner?.name,
++              uploader: usableCredit(detail.owner?.name) ?? usableCredit(best.owner.name),
 +              neteaseId: song.id,
 +              artist: song.artists,
 +              recordingTitle: preferredRecording(source.title, song)
@@ -4490,7 +4872,10 @@ index 0000000000000000000000000000000000000000..66aa7b4fbc946e3a89265416d8ce210a
 +        ],
 +      ),
 +    );
-+    if (confirmed == true) await controller.replaceSource(song, replacement);
++    if (confirmed == true) {
++      await controller.replaceSource(song, replacement,
++          uploader: usableCredit(detail.owner?.name) ?? usableCredit(candidate!.owner.name));
++    }
 +  }
 +
 +  Future<void> _play(ListeningPlaylist list, ListeningSong song) async {
@@ -4533,6 +4918,7 @@ index 0000000000000000000000000000000000000000..66aa7b4fbc946e3a89265416d8ce210a
 +        song.nameEdited = true;
 +        song.namedSource = song.source.key;
 +        await controller.save();
++        unawaited(controller.refreshAuthors());
 +      }
 +    } else {
 +      throw StateError('读取视频标签失败，请稍后重试');
@@ -4810,6 +5196,15 @@ index 0000000000000000000000000000000000000000..66aa7b4fbc946e3a89265416d8ce210a
 +                case 'recording':
 +                  await launchUrl(Uri.https('www.bilibili.com',
 +                      '/video/${song.recordingBvid}'), mode: LaunchMode.externalApplication);
++                case 'matchMusic':
++                  final key = song.source.key;
++                  final track = await pickNeteaseSong(context, song);
++                  if (track == null || !mounted || song.source.key != key ||
++                      !list.songs.contains(song)) return;
++                  song.selectMusic(id: track.id, title: track.name, artists: track.artists);
++                  await controller.save();
++                  if (song.creditedArtist == null) unawaited(controller.refreshAuthors());
++                  SmartDialog.showToast('已更新为 ${song.displayName} · ${song.displayArtist}');
 +                case 'netease':
 +                  await launchUrl(Uri.https('music.163.com', '/song',
 +                      {'id': song.neteaseId.toString()}), mode: LaunchMode.externalApplication);
@@ -4829,7 +5224,9 @@ index 0000000000000000000000000000000000000000..66aa7b4fbc946e3a89265416d8ce210a
 +                    song.clearMatch();
 +                    song.name = name;
 +                    song.nameEdited = true;
++                    song.namedSource = song.source.key;
 +                    await controller.save();
++                    unawaited(controller.refreshAuthors());
 +                  }
 +                case 'delete':
 +                  await controller.removeSong(list, song);
@@ -4880,6 +5277,7 @@ index 0000000000000000000000000000000000000000..66aa7b4fbc946e3a89265416d8ce210a
 +            }),
 +            itemBuilder: (_) => [
 +              const PopupMenuItem(value: 'lyrics', child: Text('歌词设置')),
++              const PopupMenuItem(value: 'matchMusic', child: Text('匹配网易云歌曲')),
 +              if (song.recordingBvid != null)
 +                const PopupMenuItem(value: 'recording', child: Text('打开匹配的录音棚视频')),
 +              if (song.neteaseId != null)
@@ -4909,6 +5307,13 @@ index 0000000000000000000000000000000000000000..66aa7b4fbc946e3a89265416d8ce210a
 +      if (action == 'rename') {
 +        final name = await _text('重命名歌单', initial: list.name);
 +        if (name != null) await controller.renamePlaylist(list, name);
++      } else if (action == 'credits') {
++        final missing = list.songs.where((song) => song.displayArtist == '未知作者');
++        final before = missing.length;
++        await controller.refreshAuthors(only: list);
++        final count = before - missing.length;
++        SmartDialog.showToast(count > 0 ? '已补全 $count 首歌曲的 UP 主' :
++            missing.isEmpty ? '歌曲均有作者信息' : '未查到更多作者，可在歌曲菜单中匹配网易云歌曲');
 +      } else {
 +        await controller.deletePlaylist(list);
 +      }
@@ -4940,6 +5345,7 @@ index 0000000000000000000000000000000000000000..66aa7b4fbc946e3a89265416d8ce210a
 +                  onSelected: (action) => _playlistAction(action, list),
 +                  itemBuilder: (_) => const [
 +                    PopupMenuItem(value: 'rename', child: Text('重命名')),
++                    PopupMenuItem(value: 'credits', child: Text('补全缺失的 UP 主')),
 +                    PopupMenuItem(value: 'delete', child: Text('删除')),
 +                  ],
 +                ),
@@ -6753,6 +7159,189 @@ index 0000000000000000000000000000000000000000..77a9d368300f5ee4563cb201443ceeb6
 +    });
 +  }
 +}
+diff --git a/test/pages/listening/credits_test.dart b/test/pages/listening/credits_test.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..53f5e1c5c394d52c1eef99f8e2a6a0a9e39d932f
+--- /dev/null
++++ b/test/pages/listening/credits_test.dart
+@@ -0,0 +1,177 @@
++import 'dart:async';
++
++import 'package:PiliPlus/pages/listening/controller.dart';
++import 'package:PiliPlus/pages/listening/models.dart';
++import 'package:PiliPlus/pages/listening/netease.dart';
++import 'package:PiliPlus/pages/listening/netease_picker.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:material_ui/material_ui.dart';
++
++const songSource = SongSource(
++  bvid: 'BV1A2421f7FR', aid: 1, cid: 2, page: 1,
++  title: '《不浪漫罪名》百万豪装录音棚',
++);
++const track = NeteaseSong(id: 156846, name: '不浪漫罪名', artists: '王杰',
++    album: '王杰精选', durationMs: 287495);
++
++class CreditsController extends ListeningController {
++  final requests = <String>[];
++  final batches = <List<int>>[];
++  Future<String?> Function(String bv)? resolve;
++  @override
++  Future<String?> lookupUploader(String bv) async {
++    requests.add(bv);
++    if (resolve != null) return resolve!(bv);
++    return 'JLRS-LeoFM';
++  }
++
++  @override
++  Future<List<NeteaseSong>> linkedSongs(List<int> ids) async {
++    batches.add(ids);
++    return [track];
++  }
++
++  @override
++  Future<void> save() async {}
++}
++
++void main() {
++  ListeningSong item(String id) => ListeningSong(
++    id: id, original: songSource, name: '不浪漫罪名', nameEdited: true,
++  );
++
++  test('empty and placeholder credits retry once per BV including lost parts', () async {
++    final c = CreditsController();
++    final songs = [
++      item('a')..artist = ' 未知作者 '
++        ..uploader = '',
++      item('b')..uploader = '  ',
++      ListeningSong(id: 'c', name: '失效分 P', original: const SongSource(
++        bvid: 'BV1A2421f7FR', aid: 1, cid: 0, page: 2, title: '已失效',
++      )),
++    ];
++    c.playlists.add(ListeningPlaylist(id: 'list', name: 'test', songs: songs));
++    c.resolve = (_) async => '';
++    await c.refreshSongNames();
++    expect(c.requests, [songSource.bvid]);
++    c.resolve = null;
++    await c.refreshSongNames();
++    expect(c.requests.length, 2);
++    for (final song in songs) {
++      expect(ListeningSong.fromJson(song.toJson()).displayArtist, 'JLRS-LeoFM');
++    }
++    await c.refreshSongNames();
++    expect(c.requests.length, 2);
++  });
++
++  test('duplicate import and local parts fill missing uploader without a request', () async {
++    final c = CreditsController();
++    final first = item('a')..name = '自定义';
++    final list = ListeningPlaylist(id: 'list', name: 'test', songs: [first]);
++    c.playlists.add(list);
++    expect(list.add(item('b')..uploader = '作者甲'), isFalse);
++    expect(first.name, '自定义');
++    expect(first.displayArtist, '作者甲');
++    final second = item('c');
++    list.songs.add(second);
++    await c.refreshAuthors();
++    expect(second.displayArtist, '作者甲');
++    expect(c.requests, isEmpty);
++  });
++
++  test('late uploader lookup cannot overwrite replacement credit', () async {
++    final c = CreditsController();
++    final song = item('a');
++    c.playlists.add(ListeningPlaylist(id: 'list', name: 'test', songs: [song]));
++    final wait = Completer<String?>();
++    c.resolve = (_) => wait.future;
++    final work = c.refreshAuthors();
++    song.replace(const SongSource(bvid: 'BV2', aid: 3, cid: 4, page: 1,
++        title: '另一个音源'), newUploader: '新作者');
++    wait.complete('旧作者');
++    await work;
++    expect(song.displayArtist, '新作者');
++  });
++
++  test('NetEase IDs restore credits independently of broken Bilibili links', () async {
++    final c = CreditsController();
++    final pending = ListeningSong(id: 'pending', name: '保留名称',
++      nameEdited: true, namedSource: 'netease',
++      original: const SongSource(bvid: 'netease_156846', aid: 156846,
++          cid: 0, page: 1, title: '失效'));
++    final old = item('old')..neteaseId = track.id;
++    c.playlists.add(ListeningPlaylist(id: 'list', name: 'test', songs: [pending, old]));
++    await c.refreshSongNames();
++    expect(c.batches.single, [track.id]);
++    expect(pending.name, '保留名称');
++    expect(pending.displayArtist, track.artists);
++    expect(old.displayArtist, track.artists);
++    expect(c.requests, [songSource.bvid]);
++    expect(old.uploader, 'JLRS-LeoFM');
++  });
++
++  test('a selected recording changes metadata only and survives reload', () {
++    final song = item('s')..uploader = 'UP'
++      ..folderIds.add(23);
++    final originalKey = song.lyricsIdentity;
++    song.selectMusic(id: track.id, title: track.name, artists: track.artists);
++    final restored = ListeningSong.fromJson(song.toJson());
++    expect(restored.lyricsIdentity, isNot(originalKey));
++    expect(restored.displayName, '不浪漫罪名');
++    expect(restored.displayArtist, '王杰');
++    expect(restored.nameEdited, isTrue);
++    expect(restored.folderIds, {23});
++    expect(restored.source.key, songSource.key);
++    expect(restored.neteaseId, track.id);
++    restored.clearMatch();
++    expect(restored.displayArtist, 'UP');
++  });
++
++  test('prefer the closest real recording over a duplicate or lyric-only entry', () {
++    final matched = matchNeteaseSongName(hint: track.name,
++        videoTitle: '王杰《不浪漫罪名》', partSeconds: 286,
++        candidates: [
++          track,
++          const NeteaseSong(id: 1897928897, name: '不浪漫罪名', artists: '王杰',
++              album: '', durationMs: 287573),
++          const NeteaseSong(id: 0, name: '不浪漫罪名', artists: '王杰',
++              album: '', durationMs: 286000),
++          const NeteaseSong(id: 99, name: '不浪漫罪名（女声版）', artists: '其他',
++              album: '', durationMs: 286000),
++        ]);
++    expect(matched, same(track));
++  });
++
++  testWidgets('song picker loads immediately, allows a new query and returns selection',
++      (tester) async {
++    tester.view.physicalSize = const Size(360, 640);
++    tester.view.devicePixelRatio = 1;
++    addTearDown(tester.view.resetPhysicalSize);
++    addTearDown(tester.view.resetDevicePixelRatio);
++    final queries = <String>[];
++    NeteaseSong? result;
++    await tester.pumpWidget(MaterialApp(home: Scaffold(body: Builder(
++      builder: (context) => TextButton(
++        onPressed: () async {
++          result = await pickNeteaseSong(context, item('s'), search: (query) async {
++            queries.add(query);
++            return query == '王杰' ? [track] : [];
++          });
++        },
++        child: const Text('搜索歌曲'),
++      ),
++    ))));
++    await tester.tap(find.text('搜索歌曲'));
++    await tester.pumpAndSettle();
++    expect(queries.single, track.name);
++    expect(find.textContaining('未找到歌曲'), findsOneWidget);
++    await tester.enterText(find.byType(TextField), '王杰');
++    await tester.tap(find.byTooltip('搜索'));
++    await tester.pumpAndSettle();
++    expect(find.text('4:47'), findsOneWidget);
++    await tester.tap(find.text(track.name));
++    await tester.pumpAndSettle();
++    expect(result, same(track));
++    expect(tester.takeException(), isNull);
++  });
++}
 diff --git a/test/pages/listening/favorite_link_test.dart b/test/pages/listening/favorite_link_test.dart
 new file mode 100644
 index 0000000000000000000000000000000000000000..175a355fccba8369af474ac383823ab105880678
@@ -7629,10 +8218,10 @@ index 0000000000000000000000000000000000000000..a6d4bc742353339e1e6b5ffb8e981ef1
 +}
 diff --git a/test/pages/listening/network_lyrics_test.dart b/test/pages/listening/network_lyrics_test.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..665ef3843f159992b0ca8c1f605421cbebbae3c6
+index 0000000000000000000000000000000000000000..ce3e9f7bb88f7b5351649a8e0d6f15e0eab1eb18
 --- /dev/null
 +++ b/test/pages/listening/network_lyrics_test.dart
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,211 @@
 +import 'package:PiliPlus/pages/listening/lyrics.dart';
 +import 'package:PiliPlus/pages/listening/models.dart';
 +import 'package:dio/dio.dart';
@@ -7734,6 +8323,30 @@ index 0000000000000000000000000000000000000000..665ef3843f159992b0ca8c1f605421cb
 +      search.close();
 +    },
 +  );
++
++  test('selected song ID fetches lyrics directly and rejects a namesake', () async {
++    final music = Dio()..interceptors.add(InterceptorsWrapper(
++      onRequest: (options, handler) {
++        expect(options.path, '/api/song/lyric');
++        expect(options.queryParameters['id'], 123);
++        handler.resolve(Response(requestOptions: options, data: {
++          'lrc': {'lyric': english},
++        }));
++      },
++    ));
++    final search = LyricsSearch(music: music);
++    addTearDown(search.close);
++    final selected = song('Test')
++      ..artist = 'Artist A'
++      ..neteaseId = 123;
++    final found = await search.forSong(selected);
++    expect(selectSongLyrics(selected, found)?.neteaseId, 123);
++    selected.neteaseId = 456;
++    expect(selectSongLyrics(selected, found), isNull);
++    selected.neteaseId = null;
++    selected.artist = 'Artist B';
++    expect(selectSongLyrics(selected, found), isNull);
++  });
 +
 +  test('manual lyric confirmation survives persistence', () {
 +    const track = LyricTrack(
