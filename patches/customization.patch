@@ -1123,10 +1123,10 @@ index 0000000000000000000000000000000000000000..81a8302d89803e523a6d5cd4792a64d3
 +}
 diff --git a/lib/pages/listening/controller.dart b/lib/pages/listening/controller.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..eb46e91caa44b0bd8a13ebaa38f0bdb0e398ea22
+index 0000000000000000000000000000000000000000..f51b34334fd5129b16fd79720a52069e28e623a1
 --- /dev/null
 +++ b/lib/pages/listening/controller.dart
-@@ -0,0 +1,1163 @@
+@@ -0,0 +1,1208 @@
 +import 'dart:async';
 +import 'dart:io' show Platform;
 +import 'dart:math';
@@ -1335,11 +1335,12 @@ index 0000000000000000000000000000000000000000..eb46e91caa44b0bd8a13ebaa38f0bdb0
 +
 +  Future<List<NeteaseSong>> linkedSongs(List<int> ids) => NeteaseClient.songs(ids);
 +
-+  Future<void> _restoreMusicCredits(List<ListeningSong> songs) async {
++  Future<void> _restoreMusicMetadata(List<ListeningSong> songs) async {
 +    final missing = <int, List<ListeningSong>>{};
 +    for (final song in songs) {
 +      final id = song.linkedMusicId;
-+      if (id != null && usableCredit(song.artist) == null) {
++      if (id != null &&
++          (usableCredit(song.artist) == null || song.musicCover == null)) {
 +        (missing[id] ??= []).add(song);
 +      }
 +    }
@@ -1351,18 +1352,54 @@ index 0000000000000000000000000000000000000000..eb46e91caa44b0bd8a13ebaa38f0bdb0
 +        var changed = false;
 +        for (final track in tracks) {
 +          final artist = usableCredit(track.artists);
-+          if (artist == null) continue;
++          final cover = albumArtUrl(track.cover);
 +          for (final song in missing[track.id] ?? const <ListeningSong>[]) {
-+            if (song.linkedMusicId != track.id || usableCredit(song.artist) != null) continue;
-+            song.artist = artist;
-+            song.neteaseId = track.id;
-+            changed = true;
++            if (song.linkedMusicId != track.id) continue;
++            if (cover != null && song.musicCover == null) {
++              song.albumCover = cover;
++              changed = true;
++            }
++            if (artist != null && usableCredit(song.artist) == null) {
++              song.artist = artist;
++              changed = true;
++            }
++            if (song.neteaseId == null) {
++              song.neteaseId = track.id;
++              changed = true;
++            }
 +          }
 +        }
 +        if (changed) await save();
 +      } catch (_) {
 +        // Failed batches can be retried on the next refresh.
 +      }
++    }
++  }
++
++  final _coverLookups = <(String, String)>{};
++
++  Future<void> _findCover(ListeningSong song) async {
++    final artist = song.creditedArtist;
++    final title = song.displayName.trim();
++    if (artist == null || title.isEmpty || song.linkedMusicId != null ||
++        song.musicCover != null || song.preferVideoCover) return;
++    final key = (title, artist);
++    if (!_coverLookups.add(key)) return;
++    try {
++      final tracks = await NeteaseClient.search('$title $artist');
++      final cover = exactAlbumCover(title, artist, tracks);
++      if (cover == null || isClosed) return;
++      var changed = false;
++      for (final item in playlists.expand((list) => list.songs)) {
++        if (item.linkedMusicId == null && item.musicCover == null &&
++            item.displayName.trim() == title && item.creditedArtist == artist) {
++          item.albumCover = cover;
++          changed = true;
++        }
++      }
++      if (changed) await save();
++    } catch (_) {
++      _coverLookups.remove(key);
 +    }
 +  }
 +
@@ -1448,13 +1485,14 @@ index 0000000000000000000000000000000000000000..eb46e91caa44b0bd8a13ebaa38f0bdb0
 +    }
 +    _naming = true;
 +    try {
-+      await _restoreMusicCredits([for (final list in playlists) ...list.songs]);
++      await _restoreMusicMetadata([for (final list in playlists) ...list.songs]);
 +      for (final list in playlists.toList()) {
 +        for (final song in list.songs.toList()) {
 +          if (isClosed) return;
 +          final source = song.source;
 +          final checkedSource = 'recording-v3:${source.key}';
 +          if (song.nameEdited || song.namedSource == checkedSource || source.cid == 0) {
++            await _findCover(song);
 +            continue;
 +          }
 +          try {
@@ -1463,17 +1501,24 @@ index 0000000000000000000000000000000000000000..eb46e91caa44b0bd8a13ebaa38f0bdb0
 +                !list.songs.contains(song)) continue;
 +            final name = await _confirmedSongName(song, source, video);
 +            if (isClosed || song.nameEdited || song.source.key != source.key ||
-+                !list.songs.contains(song) || name == null) continue;
++                !list.songs.contains(song)) continue;
++            if (name == null) {
++              await _findCover(song);
++              continue;
++            }
 +            song
 +              ..name = name.track
 +              ..artist = name.artist
++              ..albumCover = name.cover ?? (song.linkedMusicId == name.id ? song.musicCover : null)
 +              ..recordingTitle = name.title
 +              ..recordingBvid = name.bvid
 +              ..neteaseId = name.id
 +              ..namedSource = checkedSource;
 +            await save();
++            if (name.cover == null) await _findCover(song);
 +          } catch (_) {
-+            // Retry metadata later; playback remains available.
++            // A saved artist and title can still identify art when video details fail.
++            if (!isClosed && song.source.key == source.key) await _findCover(song);
 +          }
 +        }
 +      }
@@ -1487,7 +1532,7 @@ index 0000000000000000000000000000000000000000..eb46e91caa44b0bd8a13ebaa38f0bdb0
 +    await authors;
 +  }
 +
-+  Future<({String track, String artist, String title, String? bvid, int? id})?>
++  Future<({String track, String artist, String title, String? bvid, int? id, String? cover})?>
 +      _confirmedSongName(ListeningSong song, SongSource source, VideoDetailData video) async {
 +    final part = video.pages?.where((p) => p.cid == source.cid).firstOrNull;
 +    final multi = (video.pages?.length ?? 0) > 1 || (video.videos ?? 0) > 1;
@@ -1571,7 +1616,7 @@ index 0000000000000000000000000000000000000000..eb46e91caa44b0bd8a13ebaa38f0bdb0
 +      } catch (_) {}
 +    }
 +    return (track: name, artist: track.artists, title: recording ?? '${track.artists}《$name》',
-+        bvid: bvid, id: track.id > 0 ? track.id : null);
++        bvid: bvid, id: track.id > 0 ? track.id : null, cover: albumArtUrl(track.cover));
 +  }
 +
 +  String? _openError;
@@ -1613,9 +1658,11 @@ index 0000000000000000000000000000000000000000..eb46e91caa44b0bd8a13ebaa38f0bdb0
 +    if (_ownsMediaSession &&
 +        song != null &&
 +        item?.id == 'listening:${song.id}' &&
-+        (item!.title != song.displayName || item.artist != song.displayArtist)) {
++        (item!.title != song.displayName || item.artist != song.displayArtist ||
++            item.artUri != song.artwork)) {
 +      videoPlayerServiceHandler?.setListeningMediaItem(
-+        item.copyWith(title: song.displayName, artist: song.displayArtist),
++        item.copyWith(title: song.displayName, artist: song.displayArtist,
++            artUri: song.artwork),
 +      );
 +    }
 +  }
@@ -2032,9 +2079,7 @@ index 0000000000000000000000000000000000000000..eb46e91caa44b0bd8a13ebaa38f0bdb0
 +            title: song.displayName,
 +            artist: song.displayArtist,
 +            album: list.name,
-+            artUri: song.source.cover.isEmpty
-+                ? null
-+                : Uri.tryParse(song.source.cover),
++            artUri: song.artwork,
 +          ),
 +        );
 +        _publish();
@@ -2288,6 +2333,74 @@ index 0000000000000000000000000000000000000000..eb46e91caa44b0bd8a13ebaa38f0bdb0
 +    }
 +    _player?.dispose();
 +    super.onClose();
++  }
++}
+diff --git a/lib/pages/listening/cover.dart b/lib/pages/listening/cover.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..6642ff60966bfbec70c1b143f79ff77bf07fd4d8
+--- /dev/null
++++ b/lib/pages/listening/cover.dart
+@@ -0,0 +1,62 @@
++import 'package:PiliPlus/pages/listening/models.dart';
++import 'package:PiliPlus/utils/extension/num_ext.dart';
++import 'package:PiliPlus/utils/image_utils.dart';
++import 'package:cached_network_image_ce/cached_network_image.dart';
++import 'package:material_ui/material_ui.dart';
++
++/// Keep the original video thumbnail as a fallback, never overwrite the source.
++class ListeningCover extends StatelessWidget {
++  const ListeningCover({
++    super.key,
++    required this.size,
++    this.album,
++    this.video = '',
++  });
++
++  ListeningCover.song(ListeningSong song, {super.key, required this.size})
++      : album = song.activeCover,
++        video = song.videoCover;
++
++  final double size;
++  final String? album;
++  final String video;
++
++  @override
++  Widget build(BuildContext context) {
++    final pixels = size <= 64 ? 200 : 600;
++    final url = albumArtUrl(album, pixels: pixels);
++    final colors = Theme.of(context).colorScheme;
++    final fallback = ColoredBox(
++      color: colors.surfaceContainerHighest,
++      child: Icon(Icons.music_note_outlined, color: colors.onSurfaceVariant),
++    );
++
++    Widget image(String src, Widget Function() onError) => CachedNetworkImage(
++      key: ValueKey(src),
++      imageUrl: src,
++      width: size,
++      height: size,
++      fit: BoxFit.cover,
++      memCacheWidth: size.cacheSize(context),
++      fadeInDuration: const Duration(milliseconds: 150),
++      fadeOutDuration: Duration.zero,
++      placeholder: (_, _) => fallback,
++      errorBuilder: (_, _, _) => onError(),
++    );
++
++    Widget original() {
++      if (video.isEmpty) return fallback;
++      final src = albumArtUrl(video, pixels: pixels) ?? ImageUtils.safeThumbnailUrl(video);
++      if (src.isEmpty || src == url) return fallback;
++      return image(src, () => fallback);
++    }
++
++    return SizedBox.square(
++      dimension: size,
++      child: ClipRRect(
++        borderRadius: BorderRadius.circular(size <= 64 ? 8 : 18),
++        child: url == null ? original() : image(url, original),
++      ),
++    );
 +  }
 +}
 diff --git a/lib/pages/listening/favorite_link.dart b/lib/pages/listening/favorite_link.dart
@@ -3356,10 +3469,10 @@ index 0000000000000000000000000000000000000000..1d6ba073dcc449eecc6d15f000ba2025
 +}
 diff --git a/lib/pages/listening/models.dart b/lib/pages/listening/models.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..ebe6741f86fd5b6588ca40bdeafff34246072294
+index 0000000000000000000000000000000000000000..df1eda659f55612046fc1e12f476e5108b430c5f
 --- /dev/null
 +++ b/lib/pages/listening/models.dart
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,291 @@
 +/// Old imports may contain literal placeholder values from either provider.
 +String? usableCredit(String? raw) {
 +  final value = raw?.trim();
@@ -3368,6 +3481,22 @@ index 0000000000000000000000000000000000000000..ebe6741f86fd5b6588ca40bdeafff342
 +    'unknown', 'unknown artist', '<unknown>', 'null', '-',
 +  }.contains(value.toLowerCase())) return null;
 +  return value;
++}
++
++/// NetEase search supplies HTTP URLs while the detail API uses HTTPS.
++String? albumArtUrl(String? value, {int? pixels}) {
++  final raw = value?.trim() ?? '';
++  if (raw.isEmpty) return null;
++  final uri = Uri.tryParse(raw.startsWith('//') ? 'https:$raw' : raw);
++  if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https') ||
++      uri.userInfo.isNotEmpty || uri.hasPort || uri.path.length <= 1 ||
++      !uri.host.endsWith('.music.126.net')) return null;
++  return uri.replace(
++    scheme: 'https',
++    queryParameters: pixels == null ? null : {
++      ...uri.queryParameters, 'param': '${pixels}y$pixels',
++    },
++  ).toString();
 +}
 +
 +class SongSource {
@@ -3412,6 +3541,26 @@ index 0000000000000000000000000000000000000000..ebe6741f86fd5b6588ca40bdeafff342
 +  String? recordingTitle;
 +  String? recordingBvid;
 +  int? neteaseId;
++  String? albumCover;
++  bool preferVideoCover;
++
++  String? get musicCover => albumArtUrl(albumCover) ??
++      (source.bvid == 'netease_$linkedMusicId' ? albumArtUrl(source.cover) : null);
++
++  String get videoCover => source.bvid.startsWith('netease_') ? '' : source.cover;
++
++  String? get activeCover =>
++      preferVideoCover && videoCover.isNotEmpty ? null : musicCover;
++
++  Uri? get artwork {
++    final url = albumArtUrl(activeCover, pixels: 600) ?? videoCover.trim();
++    if (url.isEmpty) return null;
++    final uri = Uri.tryParse(url.startsWith('//') ? 'https:$url' : url);
++    if (uri == null || uri.host.isEmpty ||
++        (uri.scheme != 'http' && uri.scheme != 'https')) return null;
++    return uri.replace(scheme: 'https');
++  }
++
 +  String? artist;
 +  String? uploader;
 +
@@ -3463,8 +3612,15 @@ index 0000000000000000000000000000000000000000..ebe6741f86fd5b6588ca40bdeafff342
 +    return match == null ? null : int.tryParse(match[1]!);
 +  }
 +
-+  void selectMusic({required int id, required String title, required String artists}) {
++  void selectMusic({
++    required int id,
++    required String title,
++    required String artists,
++    String? cover,
++  }) {
 +    if (id != linkedMusicId) clearMatch();
++    albumCover = albumArtUrl(cover) ?? albumCover;
++    preferVideoCover = false;
 +    name = title.trim();
 +    artist = usableCredit(artists);
 +    neteaseId = id;
@@ -3476,6 +3632,8 @@ index 0000000000000000000000000000000000000000..ebe6741f86fd5b6588ca40bdeafff342
 +
 +  void clearMatch() {
 +    recordingTitle = recordingBvid = null;
++    albumCover = null;
++    preferVideoCover = false;
 +    neteaseId = null;
 +    artist = null;
 +  }
@@ -3495,6 +3653,8 @@ index 0000000000000000000000000000000000000000..ebe6741f86fd5b6588ca40bdeafff342
 +    this.nameEdited = false,
 +    this.namedSource,
 +    this.neteaseId,
++    this.albumCover,
++    this.preferVideoCover = false,
 +    this.recordingBvid,
 +    this.recordingTitle,
 +    this.uploader,
@@ -3526,6 +3686,8 @@ index 0000000000000000000000000000000000000000..ebe6741f86fd5b6588ca40bdeafff342
 +        json['nameEdited'] ?? (json['name'] != json['original']['title']),
 +    namedSource: json['namedSource'],
 +    neteaseId: json['neteaseId'],
++    albumCover: albumArtUrl(json['albumCover']),
++    preferVideoCover: json['preferVideoCover'] == true,
 +    recordingBvid: json['recordingBvid'],
 +    recordingTitle: json['recordingTitle'],
 +    uploader: json['uploader'],
@@ -3546,6 +3708,8 @@ index 0000000000000000000000000000000000000000..ebe6741f86fd5b6588ca40bdeafff342
 +    'nameEdited': nameEdited,
 +    'namedSource': namedSource,
 +    'neteaseId': neteaseId,
++    if (albumCover != null) 'albumCover': albumCover,
++    if (preferVideoCover) 'preferVideoCover': true,
 +    'recordingBvid': recordingBvid,
 +    'recordingTitle': recordingTitle,
 +    'uploader': uploader,
@@ -3590,9 +3754,9 @@ index 0000000000000000000000000000000000000000..ebe6741f86fd5b6588ca40bdeafff342
 +      final saved = existing.first;
 +      saved.folderIds.addAll(song.folderIds);
 +      saved.uploader = usableCredit(song.uploader) ?? usableCredit(saved.uploader);
-+      if (saved.linkedMusicId != null && saved.linkedMusicId == song.linkedMusicId &&
-+          usableCredit(saved.artist) == null) {
-+        saved.artist = usableCredit(song.artist);
++      if (saved.linkedMusicId != null && saved.linkedMusicId == song.linkedMusicId) {
++        saved.albumCover ??= song.musicCover;
++        saved.artist = usableCredit(saved.artist) ?? usableCredit(song.artist);
 +      }
 +      return false;
 +    }
@@ -3602,17 +3766,17 @@ index 0000000000000000000000000000000000000000..ebe6741f86fd5b6588ca40bdeafff342
 +}
 diff --git a/lib/pages/listening/netease.dart b/lib/pages/listening/netease.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..aed76bfc38d271b1eacc11f6763773e3926b0ff7
+index 0000000000000000000000000000000000000000..c9e8f652195e03a7a995b09303160649d1bcfe88
 --- /dev/null
 +++ b/lib/pages/listening/netease.dart
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,412 @@
 +import 'dart:convert';
 +import 'dart:math';
 +
 +import 'package:PiliPlus/http/browser_ua.dart';
 +import 'package:PiliPlus/models/search/result.dart';
 +import 'package:dio/dio.dart';
-+import 'package:PiliPlus/pages/listening/models.dart' show usableCredit;
++import 'package:PiliPlus/pages/listening/models.dart' show albumArtUrl, usableCredit;
 +
 +/// A reference to a NetEase Cloud Music song or playlist.
 +class NeteaseLink {
@@ -3750,6 +3914,20 @@ index 0000000000000000000000000000000000000000..aed76bfc38d271b1eacc11f6763773e3
 +  if (matches.length == 1) return matches.values.single;
 +  final credited = matches.values.where((song) => creditsArtist(videoTitle, song));
 +  return credited.length == 1 ? credited.single : null;
++}
++
++/// For an unlinked song, a video uploader or a title alone is not an artist
++/// credit. Do not choose between different albums of the same recording.
++String? exactAlbumCover(String title, String artist, Iterable<NeteaseSong> songs) {
++  String clean(String value) => value.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
++  final covers = <String>{};
++  for (final track in songs) {
++    if (clean(track.name) != clean(title) ||
++        clean(track.artists) != clean(artist)) continue;
++    final cover = albumArtUrl(track.cover);
++    if (cover != null) covers.add(cover);
++  }
++  return covers.length == 1 ? covers.single : null;
 +}
 +
 +bool creditsArtist(String title, NeteaseSong track) {
@@ -4000,17 +4178,18 @@ index 0000000000000000000000000000000000000000..aed76bfc38d271b1eacc11f6763773e3
 +      artists: artists.toSet().join(' / '),
 +      album: album,
 +      durationMs: duration is num ? duration.toInt() : 0,
-+      cover: cover,
++      cover: albumArtUrl(cover) ?? '',
 +    );
 +  }
 +}
 diff --git a/lib/pages/listening/netease_picker.dart b/lib/pages/listening/netease_picker.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..ae9857085d4030f96a428e91ed71506a7c1b9866
+index 0000000000000000000000000000000000000000..a317fb33480dc43af567c616af7dbcc1df283a6b
 --- /dev/null
 +++ b/lib/pages/listening/netease_picker.dart
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,145 @@
 +import 'package:PiliPlus/pages/listening/models.dart';
++import 'package:PiliPlus/pages/listening/cover.dart';
 +import 'package:PiliPlus/pages/listening/netease.dart';
 +import 'package:material_ui/material_ui.dart';
 +
@@ -4125,6 +4304,9 @@ index 0000000000000000000000000000000000000000..ae9857085d4030f96a428e91ed71506a
 +                  for (final track in tracks)
 +                    ListTile(
 +                      contentPadding: EdgeInsets.zero,
++                      horizontalTitleGap: 10,
++                      leading: track.cover.isEmpty
++                          ? null : ListeningCover(size: 40, album: track.cover),
 +                      selected: widget.song.neteaseId == track.id,
 +                      title: Text(track.name, maxLines: 2, overflow: TextOverflow.ellipsis),
 +                      subtitle: Text([
@@ -4256,14 +4438,14 @@ index 0000000000000000000000000000000000000000..623304e56b1cb76f3342ae2257e05999
 +}
 diff --git a/lib/pages/listening/view.dart b/lib/pages/listening/view.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..3a9f4a62459a485bab4ef711c52e2c6d7d24ccf4
+index 0000000000000000000000000000000000000000..05938c56fbdb3fdc98f5221cf676e14e9813e66e
 --- /dev/null
 +++ b/lib/pages/listening/view.dart
-@@ -0,0 +1,1342 @@
+@@ -0,0 +1,1387 @@
 +import 'dart:async';
 +import 'package:url_launcher/url_launcher.dart' show launchUrl, LaunchMode;
 +
-+import 'package:PiliPlus/common/widgets/image/network_img_layer.dart';
++import 'package:PiliPlus/pages/listening/cover.dart';
 +import 'package:PiliPlus/http/fav.dart';
 +import 'package:PiliPlus/http/loading_state.dart';
 +import 'package:PiliPlus/http/user.dart';
@@ -4764,6 +4946,7 @@ index 0000000000000000000000000000000000000000..3a9f4a62459a485bab4ef711c52e2c6d
 +              namedSource: 'netease',
 +              uploader: usableCredit(detail.owner?.name) ?? usableCredit(best.owner.name),
 +              neteaseId: song.id,
++              albumCover: albumArtUrl(song.cover),
 +              artist: song.artists,
 +              recordingTitle: preferredRecording(source.title, song)
 +                  ? source.title : '${song.artists}《${song.name}》',
@@ -4824,6 +5007,7 @@ index 0000000000000000000000000000000000000000..3a9f4a62459a485bab4ef711c52e2c6d
 +        nameEdited: true,
 +        namedSource: 'netease',
 +        neteaseId: song.id,
++        albumCover: albumArtUrl(song.cover),
 +        artist: song.artists,
 +        original: source,
 +        error: error ?? '未找到匹配的 B 站音源，请手动换源',
@@ -5052,6 +5236,11 @@ index 0000000000000000000000000000000000000000..3a9f4a62459a485bab4ef711c52e2c6d
 +                      padding: const EdgeInsets.symmetric(vertical: 8),
 +                      child: Row(
 +                        children: [
++                          if (song != null && MediaQuery.sizeOf(context).width >= 350 &&
++                              song.error == null && song.artwork != null) ...[
++                            ListeningCover.song(song, size: 42),
++                            const SizedBox(width: 10),
++                          ],
 +                          Expanded(
 +                            child: Column(
 +                              crossAxisAlignment: CrossAxisAlignment.start,
@@ -5123,6 +5312,44 @@ index 0000000000000000000000000000000000000000..3a9f4a62459a485bab4ef711c52e2c6d
 +    );
 +  });
 +
++  Widget _lyricsWithCover(BoxConstraints constraints) {
++    final lyrics = CompactListeningLyrics(controller: controller);
++    if (!_listExpanded && constraints.maxHeight >= 140) {
++      final tablet = MediaQuery.sizeOf(context).shortestSide >= 600;
++      return Obx(() {
++        final song = controller.current.value;
++        if (song == null || song.artwork == null) return lyrics;
++        final size = tablet
++            ? (constraints.maxWidth * .32).clamp(0.0, constraints.maxHeight * .8).toDouble()
++            : (constraints.maxHeight - 216).clamp(0.0, constraints.maxWidth * .62).toDouble();
++        if (size < 96) return lyrics;
++        final cover = DecoratedBox(
++          decoration: BoxDecoration(
++            borderRadius: BorderRadius.circular(18),
++            boxShadow: const [
++              BoxShadow(color: Colors.black12, blurRadius: 20, offset: Offset(0, 8)),
++            ],
++          ),
++          child: ListeningCover.song(song, size: size),
++        );
++        if (tablet) {
++          return Stack(
++            fit: StackFit.expand,
++            children: [
++              Align(alignment: const Alignment(-.88, 0), child: cover),
++              lyrics,
++            ],
++          );
++        }
++        return Column(
++          mainAxisAlignment: MainAxisAlignment.center,
++          children: [cover, const SizedBox(height: 16), SizedBox(height: 180, child: lyrics)],
++        );
++      });
++    }
++    return lyrics;
++  }
++
 +  Widget _songList() => Obx(() {
 +    final list = controller.selected;
 +    if (list.songs.isEmpty) {
@@ -5154,16 +5381,7 @@ index 0000000000000000000000000000000000000000..3a9f4a62459a485bab4ef711c52e2c6d
 +            child: Stack(
 +              fit: StackFit.expand,
 +              children: [
-+                NetworkImgLayer(
-+                  src: song.source.cover,
-+                  width: 48,
-+                  height: 48,
-+                  borderRadius: BorderRadius.circular(8),
-+                  getPlaceHolder: () => ColoredBox(
-+                    color: colors.surfaceContainerHighest,
-+                    child: const Icon(Icons.music_note_outlined),
-+                  ),
-+                ),
++                ListeningCover.song(song, size: 48),
 +                if (selected || song.error != null)
 +                  DecoratedBox(
 +                    decoration: BoxDecoration(
@@ -5200,12 +5418,16 @@ index 0000000000000000000000000000000000000000..3a9f4a62459a485bab4ef711c52e2c6d
 +                case 'recording':
 +                  await launchUrl(Uri.https('www.bilibili.com',
 +                      '/video/${song.recordingBvid}'), mode: LaunchMode.externalApplication);
++                case 'toggleCover':
++                  song.preferVideoCover = !song.preferVideoCover;
++                  await controller.save();
 +                case 'matchMusic':
 +                  final key = song.source.key;
 +                  final track = await pickNeteaseSong(context, song);
 +                  if (track == null || !mounted || song.source.key != key ||
 +                      !list.songs.contains(song)) return;
-+                  song.selectMusic(id: track.id, title: track.name, artists: track.artists);
++                  song.selectMusic(id: track.id, title: track.name,
++                      artists: track.artists, cover: track.cover);
 +                  await controller.save();
 +                  if (song.creditedArtist == null) unawaited(controller.refreshAuthors());
 +                  SmartDialog.showToast('已更新为 ${song.displayName} · ${song.displayArtist}');
@@ -5282,6 +5504,11 @@ index 0000000000000000000000000000000000000000..3a9f4a62459a485bab4ef711c52e2c6d
 +            itemBuilder: (_) => [
 +              const PopupMenuItem(value: 'lyrics', child: Text('歌词设置')),
 +              const PopupMenuItem(value: 'matchMusic', child: Text('匹配网易云歌曲')),
++              if (song.musicCover != null && song.videoCover.isNotEmpty)
++                PopupMenuItem(
++                  value: 'toggleCover',
++                  child: Text(song.preferVideoCover ? '使用专辑封面' : '使用视频封面'),
++                ),
 +              if (song.recordingBvid != null)
 +                const PopupMenuItem(value: 'recording', child: Text('打开匹配的录音棚视频')),
 +              if (song.neteaseId != null)
@@ -5467,7 +5694,7 @@ index 0000000000000000000000000000000000000000..3a9f4a62459a485bab4ef711c52e2c6d
 +                secondChild: SizedBox(
 +                  width: constraints.maxWidth,
 +                  height: constraints.maxHeight,
-+                  child: CompactListeningLyrics(controller: controller),
++                  child: _lyricsWithCover(constraints),
 +                ),
 +              ),
 +            ),
@@ -7165,10 +7392,10 @@ index 0000000000000000000000000000000000000000..77a9d368300f5ee4563cb201443ceeb6
 +}
 diff --git a/test/pages/listening/credits_test.dart b/test/pages/listening/credits_test.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..53f5e1c5c394d52c1eef99f8e2a6a0a9e39d932f
+index 0000000000000000000000000000000000000000..14d9f1247455577e0989eddb868fd4f3721131a2
 --- /dev/null
 +++ b/test/pages/listening/credits_test.dart
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,206 @@
 +import 'dart:async';
 +
 +import 'package:PiliPlus/pages/listening/controller.dart';
@@ -7183,7 +7410,8 @@ index 0000000000000000000000000000000000000000..53f5e1c5c394d52c1eef99f8e2a6a0a9
 +  title: '《不浪漫罪名》百万豪装录音棚',
 +);
 +const track = NeteaseSong(id: 156846, name: '不浪漫罪名', artists: '王杰',
-+    album: '王杰精选', durationMs: 287495);
++    album: '王杰精选', durationMs: 287495,
++    cover: 'http://p2.music.126.net/test/album.jpg');
 +
 +class CreditsController extends ListeningController {
 +  final requests = <String>[];
@@ -7270,7 +7498,9 @@ index 0000000000000000000000000000000000000000..53f5e1c5c394d52c1eef99f8e2a6a0a9
 +      nameEdited: true, namedSource: 'netease',
 +      original: const SongSource(bvid: 'netease_156846', aid: 156846,
 +          cid: 0, page: 1, title: '失效'));
-+    final old = item('old')..neteaseId = track.id;
++    final old = item('old')
++      ..artist = track.artists
++      ..neteaseId = track.id;
 +    c.playlists.add(ListeningPlaylist(id: 'list', name: 'test', songs: [pending, old]));
 +    await c.refreshSongNames();
 +    expect(c.batches.single, [track.id]);
@@ -7279,6 +7509,29 @@ index 0000000000000000000000000000000000000000..53f5e1c5c394d52c1eef99f8e2a6a0a9
 +    expect(old.displayArtist, track.artists);
 +    expect(c.requests, [songSource.bvid]);
 +    expect(old.uploader, 'JLRS-LeoFM');
++    expect(old.artwork?.scheme, 'https');
++    expect(old.artwork?.queryParameters['param'], '600y600');
++    expect(pending.musicCover, old.musicCover);
++    await c.refreshSongNames();
++    expect(c.batches.length, 1);
++  });
++
++  test('album selection persists and does not destroy original video art', () {
++    const src = SongSource(bvid: 'BV1', aid: 4, cid: 3, page: 1, title: '视频',
++        cover: 'https://i0.hdslb.com/example.jpg');
++    final song = ListeningSong(id: 'id', name: '原名', original: src);
++    song.selectMusic(id: track.id, title: track.name, artists: track.artists,
++        cover: track.cover);
++    expect(song.artwork?.host, 'p2.music.126.net');
++    song.preferVideoCover = true;
++    final saved = ListeningSong.fromJson(song.toJson());
++    expect(saved.artwork.toString(), src.cover);
++    saved.preferVideoCover = false;
++    expect(saved.artwork?.host, 'p2.music.126.net');
++    saved.selectMusic(id: 2, title: '另一首', artists: '歌手');
++    expect(saved.artwork.toString(), src.cover);
++    expect(exactAlbumCover(track.name, '另一个歌手', [track]), isNull);
++    expect(exactAlbumCover(track.name, track.artists, [track]), song.musicCover);
 +  });
 +
 +  test('a selected recording changes metadata only and survives reload', () {
@@ -7326,7 +7579,10 @@ index 0000000000000000000000000000000000000000..53f5e1c5c394d52c1eef99f8e2a6a0a9
 +        onPressed: () async {
 +          result = await pickNeteaseSong(context, item('s'), search: (query) async {
 +            queries.add(query);
-+            return query == '王杰' ? [track] : [];
++            return query == '王杰' ? [NeteaseSong(
++              id: track.id, name: track.name, artists: track.artists,
++              album: track.album, durationMs: track.durationMs,
++            )] : [];
 +          });
 +        },
 +        child: const Text('搜索歌曲'),
@@ -7342,7 +7598,7 @@ index 0000000000000000000000000000000000000000..53f5e1c5c394d52c1eef99f8e2a6a0a9
 +    expect(find.text('4:47'), findsOneWidget);
 +    await tester.tap(find.text(track.name));
 +    await tester.pumpAndSettle();
-+    expect(result, same(track));
++    expect(result?.id, track.id);
 +    expect(tester.takeException(), isNull);
 +  });
 +}

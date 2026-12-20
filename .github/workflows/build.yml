@@ -39,6 +39,12 @@ on:
                 default: false
                 type: boolean
 
+            cover_tests_only:
+                description: 'Run focused listening artwork tests for a manual build'
+                required: false
+                default: false
+                type: boolean
+
             unsigned_release:
                 description: 'Build a release APK for external signing'
                 required: false
@@ -98,7 +104,12 @@ jobs:
                   sudo apt-get install -y libgtk-3-dev libx11-dev libxi-dev
 
             - name: Run customization tests
-              run: flutter test --no-pub test/pages/listening test/utils/accounts test/utils/extended_speeds_test.dart test/utils/legacy_migration_test.dart
+              run: |
+                  if [[ "${{ inputs.cover_tests_only }}" == "true" ]]; then
+                      flutter test --no-pub test/pages/listening/credits_test.dart test/pages/listening/view_test.dart
+                  else
+                      flutter test --no-pub test/pages/listening test/utils/accounts test/utils/extended_speeds_test.dart test/utils/legacy_migration_test.dart
+                  fi
 
             - name: Write key
               if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
