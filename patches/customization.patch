@@ -1123,10 +1123,10 @@ index 0000000000000000000000000000000000000000..81a8302d89803e523a6d5cd4792a64d3
 +}
 diff --git a/lib/pages/listening/controller.dart b/lib/pages/listening/controller.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..6c6922849bbf540c1653eb4669f9d04a826b8a4a
+index 0000000000000000000000000000000000000000..eb46e91caa44b0bd8a13ebaa38f0bdb0e398ea22
 --- /dev/null
 +++ b/lib/pages/listening/controller.dart
-@@ -0,0 +1,1162 @@
+@@ -0,0 +1,1163 @@
 +import 'dart:async';
 +import 'dart:io' show Platform;
 +import 'dart:math';
@@ -1330,7 +1330,6 @@ index 0000000000000000000000000000000000000000..6c6922849bbf540c1653eb4669f9d04a
 +        return usableCredit(data['owner']?['name'] as String?);
 +      }
 +    } catch (_) {}
-+    _metadataCache.remove(bv);
 +    return null;
 +  }
 +
@@ -1372,7 +1371,7 @@ index 0000000000000000000000000000000000000000..6c6922849bbf540c1653eb4669f9d04a
 +  final _authorTargets = <ListeningSong>{};
 +
 +  Future<void> refreshAuthors({ListeningPlaylist? only}) {
-+    _authorTargets.addAll(only?.songs ?? playlists.expand((list) => list.songs).toList());
++    _authorTargets.addAll(only?.songs ?? playlists.expand((list) => list.songs));
 +    final running = _updatingAuthors;
 +    if (running != null) {
 +      _authorsPending = true;
@@ -1439,7 +1438,9 @@ index 0000000000000000000000000000000000000000..6c6922849bbf540c1653eb4669f9d04a
 +
 +  Future<void> refreshSongNames() async {
 +    // Do not hold up uploader names on a slow music or lyrics search.
-+    final authors = refreshAuthors().catchError((Object _) {});
++    final authors = refreshAuthors().catchError((Object _) {
++      // Author lookup can be retried in the playlist menu.
++    });
 +    if (_naming) {
 +      _namingPending = true;
 +      await authors;
@@ -3355,7 +3356,7 @@ index 0000000000000000000000000000000000000000..1d6ba073dcc449eecc6d15f000ba2025
 +}
 diff --git a/lib/pages/listening/models.dart b/lib/pages/listening/models.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..1cce81f96a3ad704674ae968928e2c3cbdd704e2
+index 0000000000000000000000000000000000000000..ebe6741f86fd5b6588ca40bdeafff34246072294
 --- /dev/null
 +++ b/lib/pages/listening/models.dart
 @@ -0,0 +1,240 @@
@@ -3457,7 +3458,7 @@ index 0000000000000000000000000000000000000000..1cce81f96a3ad704674ae968928e2c3c
 +  // Unmatched NetEase imports from earlier versions stored only a synthetic BV.
 +  int? get linkedMusicId {
 +    if ((neteaseId ?? 0) > 0) return neteaseId;
-+    if (namedSource != 'netease' && nameEdited) return null;
++    if (namedSource != null && namedSource != 'netease') return null;
 +    final match = RegExp(r'^netease_([1-9]\d*)$').firstMatch(source.bvid);
 +    return match == null ? null : int.tryParse(match[1]!);
 +  }
@@ -4005,10 +4006,10 @@ index 0000000000000000000000000000000000000000..aed76bfc38d271b1eacc11f6763773e3
 +}
 diff --git a/lib/pages/listening/netease_picker.dart b/lib/pages/listening/netease_picker.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..ec8fc5b0eb064da40d7b21223202dee783c2422f
+index 0000000000000000000000000000000000000000..ae9857085d4030f96a428e91ed71506a7c1b9866
 --- /dev/null
 +++ b/lib/pages/listening/netease_picker.dart
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,141 @@
 +import 'package:PiliPlus/pages/listening/models.dart';
 +import 'package:PiliPlus/pages/listening/netease.dart';
 +import 'package:material_ui/material_ui.dart';
@@ -4056,7 +4057,10 @@ index 0000000000000000000000000000000000000000..ec8fc5b0eb064da40d7b21223202dee7
 +
 +  void _search() {
 +    FocusScope.of(context).unfocus();
-+    setState(() => _results = _lookup());
++    final pending = _lookup();
++    setState(() {
++      _results = pending;
++    });
 +  }
 +
 +  @override
