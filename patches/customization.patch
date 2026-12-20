@@ -7392,10 +7392,10 @@ index 0000000000000000000000000000000000000000..77a9d368300f5ee4563cb201443ceeb6
 +}
 diff --git a/test/pages/listening/credits_test.dart b/test/pages/listening/credits_test.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..14d9f1247455577e0989eddb868fd4f3721131a2
+index 0000000000000000000000000000000000000000..2c2848e15a956176a3758ffdf8fc6f5b0545f5f3
 --- /dev/null
 +++ b/test/pages/listening/credits_test.dart
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,213 @@
 +import 'dart:async';
 +
 +import 'package:PiliPlus/pages/listening/controller.dart';
@@ -7498,10 +7498,16 @@ index 0000000000000000000000000000000000000000..14d9f1247455577e0989eddb868fd4f3
 +      nameEdited: true, namedSource: 'netease',
 +      original: const SongSource(bvid: 'netease_156846', aid: 156846,
 +          cid: 0, page: 1, title: '失效'));
-+    final old = item('old')
-+      ..artist = track.artists
-+      ..neteaseId = track.id;
-+    c.playlists.add(ListeningPlaylist(id: 'list', name: 'test', songs: [pending, old]));
++    final old = item('old')..neteaseId = track.id;
++    final artworkOnly = ListeningSong(
++      id: 'art', name: track.name, artist: track.artists, nameEdited: true,
++      neteaseId: track.id,
++      original: const SongSource(bvid: 'BV-other', aid: 5, cid: 6, page: 1,
++          title: '另一个版本'),
++    );
++    c.playlists.add(ListeningPlaylist(
++      id: 'list', name: 'test', songs: [pending, old, artworkOnly],
++    ));
 +    await c.refreshSongNames();
 +    expect(c.batches.single, [track.id]);
 +    expect(pending.name, '保留名称');
@@ -7512,6 +7518,7 @@ index 0000000000000000000000000000000000000000..14d9f1247455577e0989eddb868fd4f3
 +    expect(old.artwork?.scheme, 'https');
 +    expect(old.artwork?.queryParameters['param'], '600y600');
 +    expect(pending.musicCover, old.musicCover);
++    expect(artworkOnly.musicCover, old.musicCover);
 +    await c.refreshSongNames();
 +    expect(c.batches.length, 1);
 +  });
