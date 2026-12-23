@@ -39,6 +39,12 @@ on:
                 default: false
                 type: boolean
 
+            playback_tests_only:
+                description: 'Run focused listening playback and cache tests'
+                required: false
+                default: false
+                type: boolean
+
             cover_tests_only:
                 description: 'Run focused listening artwork tests for a manual build'
                 required: false
@@ -105,7 +111,9 @@ jobs:
 
             - name: Run customization tests
               run: |
-                  if [[ "${{ inputs.cover_tests_only }}" == "true" ]]; then
+                  if [[ "${{ inputs.playback_tests_only }}" == "true" ]]; then
+                      flutter test --no-pub test/pages/listening/audio_proxy_test.dart test/pages/listening/playback_test.dart test/pages/listening/view_test.dart
+                  elif [[ "${{ inputs.cover_tests_only }}" == "true" ]]; then
                       flutter test --no-pub test/pages/listening/credits_test.dart test/pages/listening/view_test.dart
                   else
                       flutter test --no-pub test/pages/listening test/utils/accounts test/utils/extended_speeds_test.dart test/utils/legacy_migration_test.dart

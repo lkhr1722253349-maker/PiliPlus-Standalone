@@ -590,6 +590,26 @@ index 96089a5f5356a40aca9d0c1340e87a0315fbd9f9..41460d32d140137bf1b625f688d9597f
  
    // 多少人在看
    // https://api.bilibili.com/x/player/online/total?aid=913663681&cid=1203559746&bvid=BV1MM4y1s7NZ&ts=56427838
+diff --git a/lib/http/video.dart b/lib/http/video.dart
+index bf8409af0ea61fb9aad7ff324bc3cf4ca13f10d4..7949fc1f220a11402713981b519cac2893141084 100644
+--- a/lib/http/video.dart
++++ b/lib/http/video.dart
+@@ -248,6 +248,7 @@ abstract final class VideoHttp {
+     String? language,
+     bool voiceBalance = false,
+     bool fallback = false,
++    bool quiet = false,
+   }) async {
+     final dmImgStr = Utils.base64EncodeRandomString(16, 64);
+     final dmCoverImgStr = Utils.base64EncodeRandomString(32, 128);
+@@ -286,6 +287,7 @@ abstract final class VideoHttp {
+       final res = await Request().get(
+         fallback ? videoType.fallbackApi : videoType.api,
+         queryParameters: params,
++        options: quiet ? Options(extra: {'quietNetworkError': true}) : null,
+       );
+ 
+       if (res.data['code'] == 0) {
 diff --git a/lib/main.dart b/lib/main.dart
 index 39345f3ab87b2ac98445c43bb8d22858bb94d9d7..afb015323606e637940d67d80a7072c5cac162d6 100644
 --- a/lib/main.dart
@@ -720,10 +740,10 @@ index 3baa676229fa1dc29f77580778c08b2fd9ba024d..d0043aaedd122c145518056ed7480aa7
                              _controller.speed = value.toPrecision(1);
 diff --git a/lib/pages/listening/audio_proxy.dart b/lib/pages/listening/audio_proxy.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..13b6b252425f47ff2b40f5edf1096707e831e44d
+index 0000000000000000000000000000000000000000..69563a428ca70db3b0e152bc5b77958eba82a2aa
 --- /dev/null
 +++ b/lib/pages/listening/audio_proxy.dart
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,306 @@
 +import 'dart:async';
 +import 'dart:convert';
 +import 'dart:io';
@@ -741,6 +761,7 @@ index 0000000000000000000000000000000000000000..13b6b252425f47ff2b40f5edf1096707
 +  final File _cacheFile;
 +  bool _closed = false;
 +  bool _cacheRead = false;
++  final bool _bypassCache;
 +  ListeningAudioProxy._(
 +    this._server,
 +    this._client,
@@ -748,8 +769,52 @@ index 0000000000000000000000000000000000000000..13b6b252425f47ff2b40f5edf1096707
 +    this.onBytes,
 +    this.userAgent,
 +    this._cacheFile,
++    this._bypassCache,
 +  ) {
 +    _server.listen((request) => unawaited(_serve(request)));
++  }
++
++  static int _serial = 0;
++  void Function()? onCached;
++
++  static Future<File> _file(String cacheKey) async {
++    final directory = Directory(
++      '${(await getApplicationSupportDirectory()).path}${Platform.pathSeparator}listening_audio',
++    );
++    return File('${directory.path}${Platform.pathSeparator}${fileName(cacheKey)}');
++  }
++
++  static String fileName(String key) =>
++      "${base64Url.encode(utf8.encode(key)).replaceAll('=', '')}.audio";
++
++  static Future<Set<String>> cachedNames() async {
++    final names = <String>{};
++    try {
++      final directory = (await _file('')).parent;
++      await for (final file in directory.list()) {
++        if (file is File && file.path.endsWith('.audio') && await file.length() > 0) {
++          names.add(file.uri.pathSegments.last);
++        }
++      }
++    } catch (_) {
++      // Missing cache directories are normal on first use.
++    }
++    return names;
++  }
++
++  static Future<File?> cachedFile(String cacheKey) async {
++    try {
++      final file = await _file(cacheKey);
++      if (await file.length() <= 0) return null;
++      try {
++        await file.setLastModified(DateTime.now());
++      } on FileSystemException {
++        // A read-only cache can still be played.
++      }
++      return file;
++    } catch (_) {
++      return null;
++    }
 +  }
 +
 +  static Future<ListeningAudioProxy> create(
@@ -757,14 +822,11 @@ index 0000000000000000000000000000000000000000..13b6b252425f47ff2b40f5edf1096707
 +    void Function(int) onBytes, {
 +    required String userAgent,
 +    required String cacheKey,
++    bool bypassCache = false,
 +  }) async {
-+    final directory = Directory(
-+      '${(await getApplicationSupportDirectory()).path}${Platform.pathSeparator}listening_audio',
-+    );
-+    await directory.create(recursive: true);
-+    await _pruneCache(directory);
-+    final safeKey = base64Url.encode(utf8.encode(cacheKey)).replaceAll('=', '');
-+    final cacheFile = File('${directory.path}${Platform.pathSeparator}$safeKey.audio');
++    final cacheFile = await _file(cacheKey);
++    await cacheFile.parent.create(recursive: true);
++    await _pruneCache(cacheFile.parent);
 +    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
 +    final client = HttpClient()..autoUncompress = false;
 +    client.connectionTimeout = const Duration(seconds: 15);
@@ -775,6 +837,7 @@ index 0000000000000000000000000000000000000000..13b6b252425f47ff2b40f5edf1096707
 +      onBytes,
 +      userAgent,
 +      cacheFile,
++      bypassCache,
 +    );
 +  }
 +
@@ -811,7 +874,7 @@ index 0000000000000000000000000000000000000000..13b6b252425f47ff2b40f5edf1096707
 +        await response.close();
 +        return;
 +      }
-+      if (!_cacheRead && await _cacheFile.exists()) {
++      if (!_bypassCache && !_cacheRead && await _cacheFile.exists()) {
 +        _cacheRead = await _cacheFile.length() > 0;
 +      }
 +      if (_cacheRead) {
@@ -906,42 +969,70 @@ index 0000000000000000000000000000000000000000..13b6b252425f47ff2b40f5edf1096707
 +    }
 +
 +    File? partialFile;
-+    IOSink? cacheSink;
++    RandomAccessFile? writer;
 +    final contentRange = remote.headers.value(HttpHeaders.contentRangeHeader);
 +    final fullRange = RegExp(r'^bytes 0-(\d+)/(\d+)$').firstMatch(contentRange ?? '');
 +    final completeRange = fullRange != null &&
 +        int.parse(fullRange[1]!) + 1 == int.parse(fullRange[2]!) &&
 +        int.parse(fullRange[2]!) == remote.contentLength;
-+    if ((remote.statusCode == HttpStatus.ok && contentRange == null) ||
-+        (remote.statusCode == HttpStatus.partialContent && completeRange)) {
-+      partialFile = File('${_cacheFile.path}.part');
-+      try {
-+        cacheSink = partialFile.openWrite();
-+      } catch (_) {
-+        partialFile = null;
++    final mime = remote.headers.contentType?.mimeType;
++    final cacheable = mime != 'text/html' && mime != 'application/json' &&
++        remote.contentLength <= _maxCacheBytes &&
++        ((remote.statusCode == HttpStatus.ok && contentRange == null) ||
++            (remote.statusCode == HttpStatus.partialContent && completeRange));
++    var received = 0;
++    try {
++      if (cacheable) {
++        partialFile = File('${_cacheFile.path}.${_serial++}.part');
++        try {
++          writer = await partialFile.open(mode: FileMode.write);
++        } on FileSystemException {
++          // Keep streaming when storage is full.
++        }
 +      }
-+    }
-+    await for (final chunk in remote) {
-+      if (_closed) break;
-+      onBytes(chunk.length);
-+      cacheSink?.add(chunk);
-+      response.add(chunk);
-+      await response.flush();
-+    }
-+    await response.close();
-+    if (cacheSink != null && partialFile != null && !_closed) {
-+      try {
-+        await cacheSink.flush();
-+        await cacheSink.close();
-+        await partialFile.rename(_cacheFile.path);
-+        _cacheRead = true;
-+      } catch (_) {
-+        await cacheSink.close();
-+        if (await partialFile.exists()) await partialFile.delete();
++      await for (final chunk in remote.timeout(const Duration(seconds: 20))) {
++        if (_closed) return;
++        received += chunk.length;
++        onBytes(chunk.length);
++        response.add(chunk);
++        if (writer != null) {
++          try {
++            if (received > _maxCacheBytes) {
++              await writer.close();
++              writer = null;
++            } else {
++              await writer.writeFrom(chunk);
++            }
++          } on FileSystemException {
++            try {
++              await writer?.close();
++            } on FileSystemException {}
++            writer = null;
++          }
++        }
++        await response.flush();
 +      }
-+    } else {
-+      await cacheSink?.close();
-+      if (partialFile != null && await partialFile.exists()) await partialFile.delete();
++      if (writer != null && !_closed && received > 0 &&
++          (remote.contentLength < 0 || received == remote.contentLength)) {
++        try {
++          await writer.close();
++          writer = null;
++          await partialFile!.rename(_cacheFile.path);
++          partialFile = null;
++          _cacheRead = true;
++          onCached?.call();
++        } on FileSystemException {
++          // Failure to commit the file must not interrupt playback.
++        }
++      }
++      await response.close();
++    } finally {
++      try {
++        await writer?.close();
++      } on FileSystemException {}
++      try {
++        await partialFile?.delete();
++      } on FileSystemException {}
 +    }
 +  }
 +
@@ -1123,10 +1214,10 @@ index 0000000000000000000000000000000000000000..81a8302d89803e523a6d5cd4792a64d3
 +}
 diff --git a/lib/pages/listening/controller.dart b/lib/pages/listening/controller.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..f51b34334fd5129b16fd79720a52069e28e623a1
+index 0000000000000000000000000000000000000000..fdad64ff88743caf6935c7ed80c341d2e387461c
 --- /dev/null
 +++ b/lib/pages/listening/controller.dart
-@@ -0,0 +1,1208 @@
+@@ -0,0 +1,1263 @@
 +import 'dart:async';
 +import 'dart:io' show Platform;
 +import 'dart:math';
@@ -1198,6 +1289,9 @@ index 0000000000000000000000000000000000000000..f51b34334fd5129b16fd79720a52069e
 +    lyricsOffset.value = offset;
 +  }
 +
++  final audioCached = false.obs;
++  bool _localPlayback = false;
++  String? _failedLocalKey;
 +  ListeningAudioProxy? _audioProxy;
 +  Timer? _trafficTimer;
 +  StreamSubscription<List<ConnectivityResult>>? _networkSubscription;
@@ -1249,6 +1343,11 @@ index 0000000000000000000000000000000000000000..f51b34334fd5129b16fd79720a52069e
 +    );
 +    final service = ListeningLyrics();
 +    activeLyrics.value = service.saved(song);
++    if (activeLyrics.value != null) {
++      lyricsLoading.value = false;
++      service.close();
++      return;
++    }
 +    lyricsLoading.value = true;
 +    final name = song.name;
 +    try {
@@ -1829,6 +1928,10 @@ index 0000000000000000000000000000000000000000..f51b34334fd5129b16fd79720a52069e
 +                      : Pref.desktopVolume * 100)
 +                  .toString(),
 +          ...Pref.initBuffer(),
++          // Audio-only playback can read ahead through short network outages.
++          'cache-secs': max(360, Pref.bufferSec).toString(),
++          'demuxer-max-bytes': max(24 * 0x100000, Pref.bufferSize * 0x100000)
++              .toStringAsFixed(0),
 +        },
 +      ),
 +    );
@@ -1874,6 +1977,7 @@ index 0000000000000000000000000000000000000000..f51b34334fd5129b16fd79720a52069e
 +          } else if (_intent.requested && _ownsMediaSession &&
 +              _readyRequest == _request &&
 +              _streamRetries < 2) {
++            if (_localPlayback) _failedLocalKey = song.source.key;
 +            final list = playlists
 +                .where((list) => list.id == _playingPlaylistId)
 +                .firstOrNull;
@@ -1988,7 +2092,9 @@ index 0000000000000000000000000000000000000000..f51b34334fd5129b16fd79720a52069e
 +    loading.value = true;
 +    _publish();
 +    current.value = song;
++    audioCached.value = false;
 +    if (attempt == 0) {
++      _failedLocalKey = null;
 +      _trafficSession++;
 +      _receivedMobileBytes = 0;
 +      mobileBytes.value = 0;
@@ -2047,101 +2153,129 @@ index 0000000000000000000000000000000000000000..f51b34334fd5129b16fd79720a52069e
 +    int request,
 +  ) async {
 +    if (song.source.cid == 0) throw StateError('原视频信息不可用，请换源');
-+    final result = await VideoHttp.videoUrl(
-+      bvid: song.source.bvid,
-+      cid: song.source.cid,
-+      qn: 64,
-+      tryLook: true,
-+      videoType: VideoType.ugc,
-+    );
++    final key = song.source.key;
++    final bypass = _streamRetries > 0 && _failedLocalKey == key;
++    final cached = bypass ? null : await ListeningAudioProxy.cachedFile(key);
 +    if (request != _request) return;
-+    if (result case Success(:final response)) {
-+      final audios = response.dash?.audio;
-+      final urls = audios != null && audios.isNotEmpty
-+          ? audios.first.playUrls
-+          : response.durl?.firstOrNull?.playUrls;
-+      if (urls == null || urls.isEmpty) throw StateError('没有可播放的音源，请换源');
-+      final candidates = {VideoUtils.getCdnUrl(urls, isAudio: true), ...urls};
-+      final url = candidates.elementAt(_streamRetries % candidates.length);
-+      await _playerLock.synchronized(() async {
-+        if (request != _request) return;
-+        final player = await _ensurePlayer();
-+        if (request != _request) return;
-+        if (!_ownsMediaSession) {
-+          await videoPlayerServiceHandler?.pause();
-+          await PlPlayerController.pauseIfExists();
-+        }
-+        if (request != _request) return;
-+        _bindSession();
-+        videoPlayerServiceHandler?.setListeningMediaItem(
-+          MediaItem(
-+            id: 'listening:${song.id}',
-+            title: song.displayName,
-+            artist: song.displayArtist,
-+            album: list.name,
-+            artUri: song.artwork,
-+          ),
-+        );
-+        _publish();
-+        if (!await _acquireFocus(request) || request != _request) return;
-+        player.setMediaHeader(
-+          userAgent: BrowserUa.pc,
-+          headers: {'Referer': 'https://www.bilibili.com/'},
-+        );
-+        await _watchNetwork();
-+        if (request != _request) return;
++    String? url;
++    if (cached == null) {
++      final result = await VideoHttp.videoUrl(
++        bvid: song.source.bvid,
++        cid: song.source.cid,
++        qn: 64,
++        quiet: true,
++        tryLook: true,
++        videoType: VideoType.ugc,
++      );
++      if (request != _request) return;
++      if (result case Success(:final response)) {
++        final audios = response.dash?.audio;
++        final urls = audios != null && audios.isNotEmpty
++            ? audios.first.playUrls
++            : response.durl?.firstOrNull?.playUrls;
++        if (urls == null || urls.isEmpty) throw StateError('没有可播放的音源，请换源');
++        final candidates = {VideoUtils.getCdnUrl(urls, isAudio: true), ...urls};
++        url = candidates.elementAt(_streamRetries % candidates.length);
++      } else {
++        throw StateError(result.toString());
++      }
++      unawaited(_watchNetwork());
++    }
++    await _playerLock.synchronized(() async {
++      if (request != _request) return;
++      final player = await _ensurePlayer();
++      if (request != _request) return;
++      if (!_ownsMediaSession) {
++        await videoPlayerServiceHandler?.pause();
++        await PlPlayerController.pauseIfExists();
++      }
++      if (request != _request) return;
++      _bindSession();
++      videoPlayerServiceHandler?.setListeningMediaItem(
++        MediaItem(
++          id: 'listening:${song.id}',
++          title: song.displayName,
++          artist: song.displayArtist,
++          album: list.name,
++          artUri: song.artwork,
++        ),
++      );
++      _publish();
++      if (!await _acquireFocus(request) || request != _request) return;
++      player.setMediaHeader(
++        userAgent: BrowserUa.pc,
++        headers: {'Referer': 'https://www.bilibili.com/'},
++      );
++      final previousProxy = _audioProxy;
++      if (previousProxy != null || _localPlayback) {
++        // mpv can still be reading the previous stream after EOF or pause.
++        await player.stop();
++        _audioProxy = null;
++        _localPlayback = false;
++        await previousProxy?.close();
++      }
++      if (request != _request) return;
++      String media;
++      if (cached != null) {
++        media = cached.uri.toString();
++        _localPlayback = true;
++        audioCached.value = true;
++      } else {
 +        _trafficTimer ??= Timer.periodic(
 +          const Duration(seconds: 1),
 +          (_) => mobileBytes.value = _receivedMobileBytes,
 +        );
 +        final trafficSession = _trafficSession;
-+        final previousProxy = _audioProxy;
-+        if (previousProxy != null) {
-+          // mpv can still be reading the previous stream after EOF or pause.
-+          await player.stop();
-+          _audioProxy = null;
-+          await previousProxy.close();
-+        }
-+        if (request != _request) return;
 +        final proxy = await ListeningAudioProxy.create(
-+          Uri.parse(url),
++          Uri.parse(url!),
 +          (bytes) {
 +            if (trafficSession == _trafficSession && isMobileNetwork.value) {
 +              _receivedMobileBytes += bytes;
 +            }
 +          },
 +          userAgent: BrowserUa.pc,
-+          cacheKey: song.source.key,
++          cacheKey: key,
++          bypassCache: bypass,
 +        );
 +        if (request != _request) {
 +          await proxy.close();
 +          return;
 +        }
 +        _audioProxy = proxy;
-+        unawaited(loadCurrentLyrics());
-+        _openError = null;
-+        _openingRequest = request;
-+        final startup = _startup = _startupRequest == request
-+            ? Completer<String?>()
-+            : null;
-+        try {
-+          await player.open(Media(proxy.url));
-+          if (request != _request) return;
-+          await player.setRate(speed.value);
-+          if (_openError case final error?) throw StateError(error);
-+          if (startup != null) {
-+            final error = await startup.future.timeout(const Duration(seconds: 12));
-+            if (request != _request) return;
-+            if (error != null) throw StateError(error);
++        proxy.onCached = () {
++          if (identical(proxy, _audioProxy) && current.value?.source.key == key) {
++            audioCached.value = true;
 +          }
-+        } finally {
-+          _startup = null;
-+          _openingRequest = null;
++        };
++        media = proxy.url;
++      }
++      unawaited(loadCurrentLyrics());
++      _openError = null;
++      _openingRequest = request;
++      final startup = _startup = _startupRequest == request
++          ? Completer<String?>()
++          : null;
++      try {
++        await player.open(Media(media));
++        if (request != _request) return;
++        await player.setRate(speed.value);
++        if (_openError case final error?) throw StateError(error);
++        if (startup != null) {
++          final error = await startup.future.timeout(const Duration(seconds: 12));
++          if (request != _request) return;
++          if (error != null) throw StateError(error);
 +        }
-+      });
-+    } else {
-+      throw StateError(result.toString());
-+    }
++      } catch (_) {
++        if (cached != null && request == _request) {
++          _failedLocalKey = key;
++          audioCached.value = false;
++        }
++        rethrow;
++      } finally {
++        _startup = null;
++        _openingRequest = null;
++      }
++    });
 +  }
 +
 +  Future<bool> _acquireFocus(int request) async {
@@ -2234,16 +2368,28 @@ index 0000000000000000000000000000000000000000..f51b34334fd5129b16fd79720a52069e
 +        if ((target + offset) % list.songs.length != index ||
 +            list.songs.length == 1)
 +          list.songs[(target + offset) % list.songs.length],
-+    ].take(3).toList();
-+    for (final (offset, candidate) in candidates.indexed) {
++    ];
++    final limit = min(3, candidates.length);
++    for (var offset = 0; offset < limit; offset++) {
++      final candidate = candidates[offset];
 +      final expectedRequest = _request + 1;
 +      final result = await _play(
 +        list,
 +        candidate,
-+        reportFailure: offset == candidates.length - 1,
++        reportFailure: offset == limit - 1,
 +        automatic: true,
 +      );
 +      if (result != false || expectedRequest != _request) return;
++      if (offset == 0 && candidates.length > 2) {
++        // After retries fail, look beyond the normal three-track window.
++        final keys = await ListeningAudioProxy.cachedNames();
++        if (expectedRequest != _request) return;
++        final hit = candidates.indexWhere(
++          (item) => keys.contains(ListeningAudioProxy.fileName(item.source.key)),
++          1,
++        );
++        if (hit > 1) candidates.insert(1, candidates.removeAt(hit));
++      }
 +    }
 +  }
 +
@@ -4438,10 +4584,10 @@ index 0000000000000000000000000000000000000000..623304e56b1cb76f3342ae2257e05999
 +}
 diff --git a/lib/pages/listening/view.dart b/lib/pages/listening/view.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..05938c56fbdb3fdc98f5221cf676e14e9813e66e
+index 0000000000000000000000000000000000000000..2340ad1749cd998ef200caf902372d066ae29924
 --- /dev/null
 +++ b/lib/pages/listening/view.dart
-@@ -0,0 +1,1387 @@
+@@ -0,0 +1,1392 @@
 +import 'dart:async';
 +import 'package:url_launcher/url_launcher.dart' show launchUrl, LaunchMode;
 +
@@ -5262,6 +5408,11 @@ index 0000000000000000000000000000000000000000..05938c56fbdb3fdc98f5221cf676e14e
 +                              ],
 +                            ),
 +                          ),
++                          if (song != null && controller.audioCached.value)
++                            const Tooltip(
++                              message: '已缓存完整音频，可离线播放',
++                              child: Icon(Icons.offline_pin_outlined, size: 17),
++                            ),
 +                          if (song != null)
 +                            IconButton(
 +                              tooltip: '歌词设置',
@@ -6770,10 +6921,21 @@ index 569aefc566b8969120b20ac6da08a7c65b40d5d2..7eebb6fc7cb261c69bfc8b4f332d8878
        await LoginUtils.onLoginMain();
      }
 diff --git a/lib/utils/accounts/account_manager/account_mgr.dart b/lib/utils/accounts/account_manager/account_mgr.dart
-index ef1897439c2bd7682c88ccc87c82ddafcbd0969b..fe61918f8a27745ac03484607611d26833603c44 100644
+index ef1897439c2bd7682c88ccc87c82ddafcbd0969b..bd9464e654e9f72c9bc68df78a4a7f223c851006 100644
 --- a/lib/utils/accounts/account_manager/account_mgr.dart
 +++ b/lib/utils/accounts/account_manager/account_mgr.dart
-@@ -231,6 +231,16 @@ class AccountManager extends Interceptor {
+@@ -140,7 +140,9 @@ class AccountManager extends Interceptor {
+       return handler.next(err);
+     }
+ 
+-    if (options.method != 'POST') toast(err);
++    if (options.method != 'POST' && options.extra['quietNetworkError'] != true) {
++      toast(err);
++    }
+ 
+     if (err.response case final res?) {
+       if (_boundRequestAccount(options) case final account?) {
+@@ -231,6 +233,16 @@ class AccountManager extends Interceptor {
  
    static Account _bindRequestAccount(RequestOptions options) {
      assert(options.extra['account'] is Account?);
@@ -7200,10 +7362,10 @@ index bca7a29c548a76fd7bce0e3c6ed2321fa05b50a2..34d50c78151d539e607d4bad16970a9a
    flutter_inappwebview_android:
 diff --git a/test/pages/listening/audio_proxy_test.dart b/test/pages/listening/audio_proxy_test.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..09082603fe468e745a15afc94a849cbb12db8f3b
+index 0000000000000000000000000000000000000000..2017995b8fbcdc797d00fe8f7b72b4f24004f55a
 --- /dev/null
 +++ b/test/pages/listening/audio_proxy_test.dart
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,133 @@
 +import 'dart:io';
 +
 +import 'package:PiliPlus/pages/listening/audio_proxy.dart';
@@ -7270,6 +7432,7 @@ index 0000000000000000000000000000000000000000..09082603fe468e745a15afc94a849cbb
 +      expect(bytes, 2048);
 +      final cacheDirectory = Directory('${support.path}${Platform.pathSeparator}listening_audio');
 +      expect(cacheDirectory.listSync().where((file) => file.path.endsWith('.audio')), isEmpty);
++      expect(await ListeningAudioProxy.cachedFile('audio-proxy-test'), isNull);
 +      final fullRequest = await client.getUrl(Uri.parse(proxy.url));
 +      fullRequest.headers.set('range', 'bytes=0-');
 +      final first = await fullRequest.close();
@@ -7282,6 +7445,10 @@ index 0000000000000000000000000000000000000000..09082603fe468e745a15afc94a849cbb
 +        if (DateTime.now().isAfter(deadline)) fail('Audio was not cached');
 +        await Future<void>.delayed(const Duration(milliseconds: 10));
 +      }
++      final local = await ListeningAudioProxy.cachedFile('audio-proxy-test');
++      expect(await local!.readAsBytes(), payload);
++      expect(await ListeningAudioProxy.cachedNames(),
++          contains(ListeningAudioProxy.fileName('audio-proxy-test')));
 +      final request = await client.getUrl(Uri.parse(proxy.url));
 +      request.headers.set('range', 'bytes=2048-4095');
 +      final second = await request.close();
@@ -7309,6 +7476,23 @@ index 0000000000000000000000000000000000000000..09082603fe468e745a15afc94a849cbb
 +      await server.close(force: true);
 +    }
 +  });
++  test('partial and empty files cannot be selected offline', () async {
++    final support = await Directory.systemTemp.createTemp();
++    final original = PathProviderPlatform.instance;
++    PathProviderPlatform.instance = _TestPathProvider(support.path);
++    try {
++      final cache = await Directory('${support.path}/listening_audio').create();
++      final file = File('${cache.path}/${ListeningAudioProxy.fileName("test")}');
++      await File('${file.path}.1.part').writeAsBytes([1, 2]);
++      await file.create();
++      expect(await ListeningAudioProxy.cachedFile('test'), isNull);
++      expect(await ListeningAudioProxy.cachedNames(), isEmpty);
++    } finally {
++      PathProviderPlatform.instance = original;
++      await support.delete(recursive: true);
++    }
++  });
++
 +  test('traffic units scale with downloaded bytes', () {
 +    expect(formatAudioBytes(0), '0 B');
 +    expect(formatAudioBytes(1024), '1.0 KB');
